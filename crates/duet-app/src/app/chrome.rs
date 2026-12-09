@@ -548,6 +548,17 @@ impl CopaneApp {
                 x += 16.0;
             }
         }
+        // The symbols around the caret (with a language server), the innermost highlighted.
+        let syms = self.symbol_path();
+        for (i, name) in syms.iter().enumerate() {
+            ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, icon::CHEVRON_RIGHT, FontId::monospace(11.0), c(col::GUTTER_FG));
+            x += 16.0;
+            let color = if i + 1 == syms.len() { c(col::ACCENT) } else { c(col::DIM) };
+            let g = ui.painter().layout_no_wrap(name.clone(), FontId::proportional(12.5), color);
+            let w = g.size().x;
+            ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, color);
+            x += w + 6.0;
+        }
         // View toggles on the right.
         let mut cmd = None;
         let area = rect.shrink2(vec2(10.0, 0.0));

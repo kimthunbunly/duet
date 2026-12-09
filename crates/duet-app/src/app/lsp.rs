@@ -36,6 +36,8 @@ pub(super) enum Pending {
     Symbols,
     WsSymbols,
     Exec,
+    /// The file's symbols for the breadcrumbs' symbol path.
+    Crumbs { path: PathBuf, version: u64 },
 }
 
 pub struct Completion {
@@ -82,6 +84,10 @@ pub struct LspState {
     dwell: Option<(BufferId, usize, Instant, bool)>,
     diag_gen: u64,
     diag_cache: HashMap<BufferId, (u64, u64, Option<DiagSet>)>,
+    /// The active file's symbols, for the breadcrumbs (path, text version, symbols).
+    pub crumbs: Option<(PathBuf, u64, Vec<SymbolEntry>)>,
+    /// Asked (or waiting to ask) for the breadcrumbs' symbols: path, version, since, sent.
+    crumbs_wanted: Option<(PathBuf, u64, Instant, bool)>,
 }
 
 impl LspState {
@@ -97,6 +103,8 @@ impl LspState {
             dwell: None,
             diag_gen: 0,
             diag_cache: HashMap::new(),
+            crumbs: None,
+            crumbs_wanted: None,
         }
     }
 }
@@ -265,6 +273,52 @@ impl CopaneApp {
         if self.lsp.popup.as_ref().is_some_and(|p| Some(p.buf) != active || self.buf_version(p.buf) != p.version) {
             self.lsp.popup = None;
         }
+        self.crumbs_tick();
+    }
+
+    /// Ask for the active file's symbols when its text settles (not on every edit: each ask
+    /// makes the server send the whole file's symbols).
+    fn crumbs_tick(&mut self) {
+        let Some(b) = self.buffers.active() else { return };
+        let (path, version) = (b.path.clone(), b.text.version);
+        if self.lsp.crumbs.as_ref().is_some_and(|(p, v, _)| *p == path && *v == version) {
+            return;
+        }
+        match &self.lsp.crumbs_wanted {
+            Some((p, v, _, true)) if *p == path && *v == version => {}
+            Some((p, v, at, false)) if *p == path && *v == version => {
+                let wait = Duration::from_millis(600);
+                if at.elapsed() < wait {
+                    self.ctx.request_repaint_after(wait - at.elapsed());
+                    return;
+                }
+                match self.lsp.mgr.document_symbols(&path) {
+                    Some(rid) => {
+                        self.lsp.pending.insert(rid, Pending::Crumbs { path: path.clone(), version });
+                        self.lsp.crumbs_wanted = Some((path, version, Instant::now(), true));
+                    }
+                    // No language server: no symbol path (as copane).
+                    None => {
+                        self.lsp.crumbs = Some((path, version, vec![]));
+                        self.lsp.crumbs_wanted = None;
+                    }
+                }
+            }
+            _ => {
+                self.lsp.crumbs_wanted = Some((path, version, Instant::now(), false));
+                self.ctx.request_repaint_after(Duration::from_millis(620));
+            }
+        }
+    }
+
+    /// Names of the symbols around the caret, outermost first (empty: none known).
+    pub(super) fn symbol_path(&self) -> Vec<String> {
+        let Some(b) = self.buffers.active() else { return vec![] };
+        let Some((p, _, syms)) = &self.lsp.crumbs else { return vec![] };
+        if *p != b.path || syms.is_empty() {
+            return vec![];
+        }
+        duet_lsp::symbol_path_at(syms, to_lsp(&b.text, b.text.primary().head))
     }
 
     fn lsp_event(&mut self, ev: LspEvent) {
@@ -379,6 +433,12 @@ impl CopaneApp {
                 }
                 let rows = list.iter().map(|s| self.symbol_row(s, false)).collect();
                 self.modal = Some(Modal::Locations { title: "Go to symbol in file".into(), query: String::new(), selected: 0, rows });
+            }
+            (Pending::Crumbs { path, version }, LspResponse::DocumentSymbols(list)) => {
+                if self.lsp.crumbs_wanted.as_ref().is_some_and(|(p, v, _, _)| *p == path && *v == version) {
+                    self.lsp.crumbs_wanted = None;
+                }
+                self.lsp.crumbs = Some((path, version, list));
             }
             (Pending::WsSymbols, LspResponse::WorkspaceSymbols(list)) => {
                 let new_rows: Vec<LocRow> = list.iter().map(|s| self.symbol_row(s, true)).collect();
