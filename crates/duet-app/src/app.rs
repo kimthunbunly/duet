@@ -1454,7 +1454,14 @@ impl eframe::App for CopaneApp {
 
         let show_tree = self.tree_visible && self.maximized.is_none();
         let show_ai = self.ai_visible && self.maximized != Some(Focus::Editor);
-        let show_editor = self.maximized != Some(Focus::Ai);
+        // editor.startHidden (as copane): no editor while no file is open; the AI pane takes its
+        // room and the editor shows when a file opens.
+        let empty_hidden = show_ai && self.config.editor.start_hidden && self.buffers.list().is_empty();
+        let show_editor = self.maximized != Some(Focus::Ai) && !empty_hidden;
+        if empty_hidden && self.focus == Focus::Editor && self.modal.is_none() {
+            // The hidden editor can't hold the keyboard: the AI takes it.
+            self.focus = Focus::Ai;
+        }
         let panel = Frame::new().fill(c(col::PANEL_BG));
         let mut tree_w = None;
         let mut ai_w = None;
@@ -1465,7 +1472,9 @@ impl eframe::App for CopaneApp {
         }
         if show_ai {
             let w = ui.available_width();
-            let p = egui::Panel::right("ai").resizable(true).frame(panel);
+            // Full width uses its own id: a panel remembers its size, and the normal one must come
+            // back at its own width when the editor shows again.
+            let p = egui::Panel::right(if show_editor { "ai" } else { "ai-full" }).resizable(show_editor).frame(panel);
             let p = if show_editor { p.default_size(self.layout.ai_width.unwrap_or(w * 0.42)) } else { p.exact_size(w) };
             let r = p.show(ui, |ui| self.ai_panel(ui, &ai_events));
             if show_editor {
