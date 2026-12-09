@@ -304,6 +304,12 @@ impl CopaneApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
+                // A new release: installed (restart to run it) or ready to install.
+                if let Some((text, restart)) = crate::updates::status()
+                    && item(ui, small(text, col::ACCENT), if restart { "Restart Duet to run the new version" } else { "Install the new version" })
+                {
+                    cmd = Some(if restart { "app.restart" } else { "app.installUpdate" });
+                }
                 // Duet plus the language servers, agents and terminals it started; click for each one's share.
                 if let Some(u) = self.resources.as_ref().and_then(|r| r.latest())
                     && item(ui, small(super::workspace::usage_text(&u), col::HEADER_FG), "CPU and memory of Duet and what it started")

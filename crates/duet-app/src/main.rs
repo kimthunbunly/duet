@@ -12,6 +12,7 @@ mod markdown_view;
 mod style;
 mod watcher;
 mod welcome;
+mod updates;
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,8 @@ struct Shell {
     active: usize,
     /// Shown when no project is open (at startup, or after the last tab closed).
     welcome: Option<welcome::Welcome>,
+    /// Background update checks (stop when dropped).
+    _updates: duet_core::update::AutoUpdate,
 }
 
 impl Shell {
@@ -191,11 +194,12 @@ fn main() -> eframe::Result {
         "Duet",
         options,
         Box::new(move |cc| {
+            let updates = || updates::start(duet_core::config::load_config(&duet_core::config::config_read_path()).0.update, &cc.egui_ctx);
             Ok(Box::new(match start {
                 Ok((root, open)) => {
                     let restored = restored.filter(|r| r.root.as_ref() == Some(&root));
                     let others = restored.as_ref().map(|r| r.projects.clone()).unwrap_or_default();
-                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None };
+                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None, _updates: updates() };
                     // A restart brings the other project tabs back too.
                     for r in others.into_iter().filter(|r| r.is_dir()) {
                         shell.open(&cc.egui_ctx, r);
@@ -205,7 +209,7 @@ fn main() -> eframe::Result {
                 }
                 Err(()) => {
                     style::install(&cc.egui_ctx);
-                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)) }
+                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), _updates: updates() }
                 }
             }))
         }),

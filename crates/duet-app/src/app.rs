@@ -296,6 +296,10 @@ impl CopaneApp {
         match id {
             "app.quit" => self.leave(Leave::Quit, ctx),
             "app.restart" => self.leave(Leave::Restart, ctx),
+            "app.installUpdate" => {
+                self.notify("Checking for a new release…", NoticeKind::Info);
+                crate::updates::check_now(ctx);
+            }
             "view.toggleResources" => self.toggle_resources(ctx),
             "file.save" => self.save_active(),
             "file.saveAll" => {
@@ -1426,6 +1430,9 @@ impl eframe::App for CopaneApp {
         self.git_tick();
         self.lsp_tick();
         self.format_tick();
+        if let Some(msg) = crate::updates::take_message() {
+            self.notify(msg, NoticeKind::Info);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
             let root = self.root.clone();
             self.rv.save_now(&root);
