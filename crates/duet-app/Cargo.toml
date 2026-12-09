@@ -23,3 +23,6 @@ sysinfo = { version = "0.40.5", default-features = false, features = ["system"] 
 [[bin]]
 name = "duet"
 path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "0.6"

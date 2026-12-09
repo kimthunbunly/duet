@@ -9,6 +9,7 @@ mod image_view;
 mod keys;
 mod line_ops;
 mod markdown_view;
+mod os_notify;
 mod style;
 mod watcher;
 mod welcome;

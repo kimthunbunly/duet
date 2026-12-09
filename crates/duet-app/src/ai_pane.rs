@@ -525,9 +525,8 @@ impl AiPane {
                     let sent = self.sentinel.already_sent(s.id, t.last_output_ms());
                     if (self.config.notify == NotifyMode::Desktop || !window_focused)
                         && !sent
-                        && let Some(cmd) = ai::notify_command("Duet", &msg)
                     {
-                        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn();
+                        crate::os_notify::send("Duet", &msg);
                     }
                     out.notice = Some((msg, false));
                 }
@@ -1370,9 +1369,7 @@ impl Sentinel {
                     continue;
                 }
                 let msg = if end == StretchEnd::Waiting { format!("{name} is waiting for your answer") } else { format!("{name} finished") };
-                if let Some(cmd) = ai::notify_command("Duet", &msg) {
-                    let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn();
-                }
+                crate::os_notify::send("Duet", &msg);
                 sh.sent.lock().unwrap().insert(*id, last);
                 ctx.request_repaint();
             }
