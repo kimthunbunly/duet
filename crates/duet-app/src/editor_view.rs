@@ -31,6 +31,8 @@ pub struct EditorOutput {
     pub hover: Option<(usize, Pos2)>,
     /// Cmd / Ctrl-click: go to the definition at this position.
     pub definition: Option<usize>,
+    /// Right-click: open the editor's menu here.
+    pub context_menu: Option<Pos2>,
 }
 
 /// Problems in a file, and per line the worst one's (severity, message).
@@ -324,7 +326,22 @@ impl EditorView<'_> {
             buf.text.line_col_to_pos(line, char_col(&text, vcol).clamp(start, end))
         };
         let mods = ui.input(|i| i.modifiers);
-        if resp.double_clicked()
+        let secondary = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
+        if resp.secondary_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // As VS Code: a right-click outside the selection moves the caret there first.
+            let pos = pos_at(buf, layout, p);
+            let inside = buf.text.selections.iter().any(|s| !s.is_empty() && pos >= s.start() && pos <= s.end());
+            if !inside {
+                buf.text.set_caret(pos);
+                buf.text.goal_col = None;
+            }
+            out.clicked = true;
+            out.context_menu = Some(p);
+        } else if secondary {
+            // A right-button drag selects nothing.
+        } else if resp.double_clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
             let pos = pos_at(buf, layout, p);

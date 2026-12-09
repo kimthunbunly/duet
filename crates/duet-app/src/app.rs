@@ -1061,6 +1061,9 @@ impl CopaneApp {
         if out.clicked {
             self.focus = Focus::Editor;
         }
+        if let Some(at) = out.context_menu {
+            self.open_editor_menu(at);
+        }
     }
 
     fn ai_panel(&mut self, ui: &mut egui::Ui, events: &[Event]) {

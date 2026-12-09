@@ -154,7 +154,7 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
    single click keeps tree focus, double-click focuses the editor; opening jumps to the first
    AI change. Tree right-click menu as copane (editor menu still to do). Not yet checked by
    hand in the GUI.
-3. Context menus: tree ✅ (all but Open Preview, which waits for the Markdown preview) and editor (definition, references, quick fix,
+3. ✅ Context menus: tree and editor (definition, references, quick fix,
    cut / copy / paste / select all, send to AI, explain, fix bugs, write tests, preview).
 4. Formatter chain: `editor.formatter` auto | prettier | bun | lsp, with copane's notices; the
    same chain on save.

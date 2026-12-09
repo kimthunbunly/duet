@@ -25,7 +25,6 @@ pub enum MenuAction {
     AcceptAiFolder(PathBuf),
     OpenPreview(PathBuf),
     /// Run a command (the editor's menu).
-    #[allow(dead_code)]
     Run(&'static str),
 }
 
@@ -278,6 +277,36 @@ impl CopaneApp {
             }
             None => items.push(item(reveal_label(), "", MenuAction::Reveal(self.root.clone()))),
         }
+        self.modal = Some(Modal::Menu { at, items, selected: None });
+    }
+
+    /// Right-click in the editor (copane's `openEditorMenu`).
+    pub(super) fn open_editor_menu(&mut self, at: Pos2) {
+        let Some(b) = self.buffers.active() else { return };
+        let has_sel = b.text.selections.iter().any(|s| !s.is_empty());
+        let lsp = self.lsp.mgr.has_server(&b.path);
+        let md = super::preview::is_markdown(&b.path);
+        let ai = self.ai.has_agent();
+        let key = |a: &Self, id: &str| a.keymap.shortcut_for(id).unwrap_or_default();
+        let cmd = |a: &Self, label: &str, id: &'static str, enabled: bool| MenuItem { label: label.into(), hint: key(a, id), enabled, action: MenuAction::Run(id) };
+        let mut items = vec![
+            cmd(self, "Go to Definition", "lsp.definition", lsp),
+            cmd(self, "Find All References", "lsp.references", lsp),
+            cmd(self, "Quick Fix…", "lsp.quickFix", lsp),
+            cmd(self, "Cut", "edit.cut", true),
+            cmd(self, "Copy", "edit.copy", true),
+            cmd(self, "Paste", "edit.paste", true),
+            cmd(self, "Select All", "edit.selectAll", true),
+            cmd(self, if has_sel { "Send Selection to AI" } else { "Send File to AI" }, "ai.sendContext", ai),
+            cmd(self, "AI: Explain This", "ai.explain", ai),
+            cmd(self, "AI: Find and Fix Bugs", "ai.fix", ai),
+            cmd(self, "AI: Write Tests", "ai.tests", ai),
+        ];
+        if md {
+            items.push(cmd(self, "Open Preview", "markdown.openPreview", true));
+            items.push(cmd(self, "Open Preview to the Side", "markdown.togglePreviewSide", true));
+        }
+        self.focus = Focus::Editor;
         self.modal = Some(Modal::Menu { at, items, selected: None });
     }
 
