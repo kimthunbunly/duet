@@ -1,0 +1,887 @@
+//! The AI pane (copane's `ai/TerminalPane.tsx`): tabs of agents (claude, codex…), shell
+//! terminals and dev servers, each a real terminal. Draws alacritty's grid with egui, sends keys,
+//! pastes and the mouse wheel to the program, selects and copies text, opens `file:line` and URLs.
+
+use crate::style::c;
+use duet_core::ai::{self, AgentWatch, Service, ServiceError, StretchEnd, TerminalLink};
+use duet_core::config::{AiConfig, NotifyMode};
+use duet_core::theme::ui as col;
+use duet_term::alacritty_terminal::grid::Scroll;
+use duet_term::alacritty_terminal::index::{Column, Line, Point, Side};
+use duet_term::alacritty_terminal::selection::{Selection, SelectionType};
+use duet_term::alacritty_terminal::term::TermMode;
+use duet_term::alacritty_terminal::term::cell::Flags;
+use duet_term::alacritty_terminal::vte::ansi::CursorShape;
+use duet_term::input::{Mods, TermKey, encode, sgr_wheel, wheel_as_arrows};
+use duet_term::{SpawnOptions, Terminal, palette};
+use egui::{Align2, Color32, Event, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const FONT_SIZE: f32 = 13.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// An AI CLI. `claude_session`: the conversation id its tab resumes.
+    Agent { command: String, args: Vec<String>, claude_session: Option<String> },
+    /// The user's shell.
+    Terminal,
+    /// A dev server: a shell that runs `command`.
+    Service { command: String },
+}
+
+pub struct Session {
+    pub id: u64,
+    pub name: String,
+    pub kind: Kind,
+    pub cwd: PathBuf,
+    term: Option<Terminal>,
+    /// Why it isn't running ("claude not found in PATH").
+    start_error: Option<String>,
+    watch: AgentWatch,
+    /// The terminal's current error (✗ in the tab).
+    pub error: Option<ServiceError>,
+    last_scan: Instant,
+    /// The agent finished or asks something while you were elsewhere.
+    attention: Option<StretchEnd>,
+}
+
+impl Session {
+    pub fn is_agent(&self) -> bool {
+        matches!(self.kind, Kind::Agent { .. })
+    }
+    pub fn running(&self) -> bool {
+        self.term.as_ref().is_some_and(|t| t.exited().is_none())
+    }
+}
+
+/// What the pane asks of the app after a frame.
+#[derive(Default)]
+pub struct PaneOutput {
+    pub clicked: bool,
+    pub open_file: Option<(PathBuf, usize, usize)>,
+    pub notice: Option<(String, bool)>,
+    pub copy: Option<String>,
+    pub run_command: Option<&'static str>,
+}
+
+struct Cell {
+    w: f32,
+    h: f32,
+}
+
+pub struct AiPane {
+    pub sessions: Vec<Session>,
+    pub active: usize,
+    next_id: u64,
+    root: PathBuf,
+    config: AiConfig,
+    services: Option<Vec<Service>>,
+    pub menu_open: bool,
+    /// Option+key was sent as Meta: drop the character macOS types for it.
+    skip_text: bool,
+    started: bool,
+    ctx: egui::Context,
+    /// Enter to press in a tab shortly (after a paste, so the CLI has taken it).
+    pending_submit: Option<(u64, Instant)>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+impl AiPane {
+    pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, skip_text: false, started: false, ctx, pending_submit: None }
+    }
+
+    /// The default agent, started the first time the pane shows.
+    fn ensure_started(&mut self, cell: &Cell, size: (u16, u16)) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let (cmd, args) = (self.config.command.clone(), self.config.args.clone());
+        self.add_agent(cmd, args, size, cell);
+    }
+
+    fn cell(&self) -> Cell {
+        let font = FontId::monospace(FONT_SIZE);
+        let w = self.ctx.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        Cell { w, h: (FONT_SIZE * 1.3).round() }
+    }
+
+    fn spawn(&self, kind: &Kind, cwd: &Path, size: (u16, u16), cell: &Cell) -> Result<Terminal, String> {
+        let (program, args) = match kind {
+            Kind::Agent { command, args, claude_session } => {
+                let exe = duet_term::which(command, cwd).ok_or_else(|| format!("\"{command}\" not found in PATH"))?;
+                let args = match claude_session {
+                    Some(id) => ai::claude_args(args, id),
+                    None => args.clone(),
+                };
+                (exe.to_string_lossy().into_owned(), args)
+            }
+            Kind::Terminal | Kind::Service { .. } => (duet_term::user_shell(), vec!["-l".into()]),
+        };
+        let ctx = self.ctx.clone();
+        let scrollback = (self.config.max_scrollback_bytes / 120).clamp(1000, 100_000) as usize;
+        let mut env = HashMap::new();
+        // Don't let a nested Claude Code think it runs inside this one's session.
+        for k in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
+            if std::env::var_os(k).is_some() {
+                env.insert(k.to_string(), String::new());
+            }
+        }
+        let t = Terminal::spawn(SpawnOptions {
+            program,
+            args,
+            cwd: cwd.to_path_buf(),
+            env,
+            cols: size.0,
+            rows: size.1,
+            cell_width: cell.w as u16,
+            cell_height: cell.h as u16,
+            scrollback,
+            on_wakeup: Box::new(move || ctx.request_repaint()),
+        })
+        .map_err(|e| e.to_string())?;
+        // A service: type its command into the fresh shell (it waits until the shell reads it).
+        if let Kind::Service { command } = kind {
+            t.write(format!("{command}\r"));
+        }
+        Ok(t)
+    }
+
+    fn add(&mut self, name: String, kind: Kind, cwd: PathBuf, size: (u16, u16), cell: &Cell) {
+        let (term, start_error) = match self.spawn(&kind, &cwd, size, cell) {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e)),
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sessions.push(Session {
+            id,
+            name,
+            kind,
+            cwd,
+            term,
+            start_error,
+            watch: AgentWatch::new(),
+            error: None,
+            last_scan: Instant::now(),
+            attention: None,
+        });
+        self.active = self.sessions.len() - 1;
+    }
+
+    fn add_agent(&mut self, command: String, args: Vec<String>, size: (u16, u16), cell: &Cell) {
+        let base = Path::new(&command).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| command.clone());
+        let n = self.sessions.iter().filter(|s| s.name == base || s.name.starts_with(&format!("{base} "))).count();
+        let name = if n == 0 { base } else { format!("{base} {}", n + 1) };
+        let claude_session = ai::new_claude_session(&command, &args);
+        self.add(name, Kind::Agent { command, args, claude_session }, self.root.clone(), size, cell);
+    }
+
+    fn current_size(&self) -> (u16, u16) {
+        self.sessions.get(self.active).and_then(|s| s.term.as_ref()).map_or((100, 30), |t| (t.cols, t.rows))
+    }
+
+    pub fn new_terminal(&mut self) {
+        let cell = self.cell();
+        let size = self.current_size();
+        self.started = true;
+        let n = self.sessions.iter().filter(|s| s.kind == Kind::Terminal).count();
+        let name = if n == 0 { "terminal".to_string() } else { format!("terminal {}", n + 1) };
+        self.add(name, Kind::Terminal, self.root.clone(), size, &cell);
+    }
+
+    pub fn close_active(&mut self) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let s = self.sessions.remove(self.active);
+        if let Some(t) = &s.term {
+            t.kill();
+        }
+        self.active = self.active.min(self.sessions.len().saturating_sub(1));
+    }
+
+    pub fn cycle(&mut self, delta: isize) {
+        let n = self.sessions.len() as isize;
+        if n > 0 {
+            self.active = ((self.active as isize + delta).rem_euclid(n)) as usize;
+            self.sessions[self.active].attention = None;
+        }
+    }
+
+    /// Copy the active tab's selection.
+    pub fn selection_text(&self) -> Option<String> {
+        let t = self.sessions.get(self.active)?.term.as_ref()?;
+        t.term().lock().selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    /// The agent tab that "send to AI" types into: the visible tab when it is an agent, else the
+    /// first agent (starting one when there is none).
+    fn agent_index(&mut self) -> usize {
+        if self.sessions.get(self.active).is_some_and(|s| s.is_agent()) {
+            return self.active;
+        }
+        if let Some(i) = self.sessions.iter().position(|s| s.is_agent()) {
+            self.active = i;
+            return i;
+        }
+        let cell = self.cell();
+        self.started = true;
+        let (cmd, args) = (self.config.command.clone(), self.config.args.clone());
+        self.add_agent(cmd, args, self.current_size(), &cell);
+        self.active
+    }
+
+    /// Types `typed` into the agent as keys and `pasted` as a paste; `submit` presses Enter.
+    pub fn send_to_agent(&mut self, typed: &str, pasted: Option<&str>, submit: bool) -> bool {
+        let i = self.agent_index();
+        let Some(t) = self.sessions[i].term.as_ref() else { return false };
+        if t.exited().is_some() {
+            return false;
+        }
+        if !typed.is_empty() {
+            t.write(typed.as_bytes().to_vec());
+        }
+        if let Some(p) = pasted {
+            t.paste(p);
+        }
+        if submit {
+            self.pending_submit = Some((self.sessions[i].id, Instant::now()));
+            self.ctx.request_repaint_after(Duration::from_millis(160));
+        }
+        self.sessions[i].watch.reset();
+        true
+    }
+
+    /// The first terminal showing an error (for Ctrl+K E).
+    pub fn terminal_error(&self) -> Option<(String, ServiceError)> {
+        self.sessions.iter().filter(|s| !s.is_agent()).find_map(|s| s.error.clone().map(|e| (s.name.clone(), e)))
+    }
+
+    pub fn shutdown(&mut self) {
+        for s in &self.sessions {
+            if let Some(t) = &s.term {
+                t.kill();
+            }
+        }
+        self.sessions.clear();
+    }
+
+    // ---- background: alerts and errors (every frame, for every tab) ----
+
+    fn background(&mut self, focused: bool, window_focused: bool, out: &mut PaneOutput) {
+        if let Some((id, at)) = self.pending_submit {
+            if at.elapsed() >= Duration::from_millis(150) {
+                self.pending_submit = None;
+                if let Some(t) = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.term.as_ref()) {
+                    t.write(b"\r".to_vec());
+                }
+            } else {
+                self.ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
+        let now = now_ms();
+        for (i, s) in self.sessions.iter_mut().enumerate() {
+            let Some(t) = &s.term else { continue };
+            if let Some(text) = t.take_clipboard() {
+                out.copy = Some(text);
+            }
+            t.take_bell();
+            if s.is_agent() {
+                s.watch.output_at(t.last_output_ms());
+                if s.watch.pending() {
+                    self.ctx.request_repaint_after(Duration::from_millis(ai::QUIET_MS / 2));
+                }
+                let looking = focused && window_focused && i == self.active;
+                if let Some(end) = s.watch.tick(now, || {
+                    let rows = t.rows as usize;
+                    (0..rows).map(|r| t.screen_row_text(r)).collect::<Vec<_>>().join(" ")
+                }) && end != StretchEnd::Idle
+                    && !looking
+                    && self.config.notify != NotifyMode::Off
+                {
+                    s.attention = Some(end);
+                    let msg = match end {
+                        StretchEnd::Waiting => format!("{} is waiting for your answer", s.name),
+                        _ => format!("{} finished", s.name),
+                    };
+                    if (self.config.notify == NotifyMode::Desktop || !window_focused)
+                        && let Some(cmd) = ai::notify_command("Duet", &msg)
+                    {
+                        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn();
+                    }
+                    out.notice = Some((msg, false));
+                }
+            } else if s.last_scan.elapsed() > Duration::from_millis(700) {
+                s.last_scan = Instant::now();
+                let err = ai::last_error(&t.text_lines(400), &s.cwd);
+                if err.is_some() && s.error.is_none() && i != self.active {
+                    out.notice = Some((format!("✗ {} shows an error: Ctrl+K E sends it to the AI", s.name), true));
+                }
+                s.error = err;
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, events: &[Event]) -> PaneOutput {
+        let mut out = PaneOutput::default();
+        let cell = self.cell();
+        let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        self.header(ui, focused, &cell, &mut out);
+        let rect = ui.available_rect_before_wrap();
+        let pad = 6.0;
+        let inner = rect.shrink(pad);
+        let cols = ((inner.width() / cell.w).floor() as u16).max(10);
+        let rows = ((inner.height() / cell.h).floor() as u16).max(3);
+        self.ensure_started(&cell, (cols, rows));
+        self.background(focused, window_focused, &mut out);
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, c(col::AI_BG));
+        if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+            out.clicked = true;
+            self.menu_open = false;
+        }
+        let Some(s) = self.sessions.get_mut(self.active) else {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "No tabs. + opens an agent or a terminal.", FontId::proportional(13.0), c(col::DIM));
+            return out;
+        };
+        s.attention = None;
+        let Some(t) = s.term.as_mut() else {
+            let msg = s.start_error.clone().unwrap_or_default();
+            painter.text(rect.center(), Align2::CENTER_CENTER, format!("{msg}\nSet \"ai.command\" in the config (F1 → Open settings)."), FontId::proportional(13.0), c(col::ERROR));
+            return out;
+        };
+        t.resize(cols, rows, cell.w as u16, cell.h as u16);
+
+        // ---- input ----
+        if focused {
+            for ev in events {
+                if Self::input(t, ev, &mut self.skip_text, &mut out) {
+                    s.watch.reset();
+                    t.term().lock().scroll_display(Scroll::Bottom);
+                }
+            }
+            // An exited program: Enter starts it again.
+            if t.exited().is_some() && events.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, .. })) {
+                let (kind, cwd) = (s.kind.clone(), s.cwd.clone());
+                match self.spawn(&kind, &cwd, (cols, rows), &cell) {
+                    Ok(nt) => self.sessions[self.active].term = Some(nt),
+                    Err(e) => out.notice = Some((e, true)),
+                }
+                return out;
+            }
+        }
+        let s = &mut self.sessions[self.active];
+        let t = s.term.as_ref().unwrap();
+        let point_at = |p: Pos2, display_offset: usize| -> (Point, Side) {
+            let col = ((p.x - inner.left()) / cell.w).max(0.0);
+            let row = ((p.y - inner.top()) / cell.h).floor().clamp(0.0, rows as f32 - 1.0) as i32;
+            let side = if col.fract() < 0.5 { Side::Left } else { Side::Right };
+            (Point::new(Line(row - display_offset as i32), Column((col as usize).min(cols as usize - 1))), side)
+        };
+        let mods = ui.input(|i| i.modifiers);
+
+        // ---- mouse ----
+        {
+            let mut term = t.term().lock();
+            let offset = term.grid().display_offset();
+            let mode = *term.mode();
+            let link_click = mods.command || mods.alt;
+            if resp.drag_started() && !link_click
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                let (pt, side) = point_at(p, offset);
+                term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
+            } else if resp.dragged()
+                && let (Some(p), Some(sel)) = (ui.input(|i| i.pointer.interact_pos()), term.selection.as_mut())
+            {
+                let (pt, side) = point_at(p, offset);
+                sel.update(pt, side);
+                if p.y > rect.bottom() {
+                    term.scroll_display(Scroll::Delta(-1));
+                } else if p.y < rect.top() {
+                    term.scroll_display(Scroll::Delta(1));
+                }
+            } else if resp.double_clicked()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                let (pt, side) = point_at(p, offset);
+                let mut sel = Selection::new(SelectionType::Semantic, pt, side);
+                sel.update(pt, side);
+                term.selection = Some(sel);
+            } else if resp.clicked()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                term.selection = None;
+                if link_click {
+                    let (pt, _) = point_at(p, offset);
+                    drop(term);
+                    let line = t.screen_row_text((pt.line.0 + offset as i32) as usize);
+                    match ai::link_at(&line, pt.column.0, &s.cwd) {
+                        Some(TerminalLink::File { path, line, col }) => out.open_file = Some((path, line, col)),
+                        Some(TerminalLink::Url(url)) => {
+                            open_url(&url);
+                            out.notice = Some((format!("Opening {url}"), false));
+                        }
+                        None => {}
+                    }
+                    term = t.term().lock();
+                }
+            }
+            // Right-click copies the selection, or pastes when nothing is selected.
+            if resp.secondary_clicked() {
+                match term.selection_to_string().filter(|s| !s.is_empty()) {
+                    Some(text) => {
+                        out.copy = Some(text);
+                        term.selection = None;
+                    }
+                    None => {
+                        drop(term);
+                        if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                            t.paste(&text);
+                        }
+                        term = t.term().lock();
+                    }
+                }
+            }
+            // Wheel: the program's own scrolling when it asked for the mouse, arrows in a
+            // full-screen program, else the scrollback.
+            if resp.hovered() {
+                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                let lines = (dy / cell.h).round() as i32;
+                if lines != 0 {
+                    let mouse = mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE);
+                    if mouse && let Some(p) = resp.hover_pos() {
+                        let (pt, _) = point_at(p, 0);
+                        drop(term);
+                        for _ in 0..lines.unsigned_abs() {
+                            t.write(sgr_wheel(lines > 0, pt.column.0, pt.line.0 as usize));
+                        }
+                    } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+                        drop(term);
+                        t.write(wheel_as_arrows(lines, mode));
+                    } else {
+                        term.scroll_display(Scroll::Delta(lines));
+                    }
+                }
+                if link_click {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                } else {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                }
+            }
+        }
+
+        // ---- paint ----
+        let term = t.term().lock();
+        let content = term.renderable_content();
+        let offset = content.display_offset as i32;
+        let colors = content.colors;
+        let selection = content.selection;
+        let font = FontId::monospace(FONT_SIZE);
+        let bold_font = FontId::new(FONT_SIZE, FontFamily::Name("mono-bold".into()));
+        let default_bg = palette::resolve(duet_term::alacritty_terminal::vte::ansi::Color::Named(duet_term::alacritty_terminal::vte::ansi::NamedColor::Background), colors, false);
+        let y_of = |line: i32| inner.top() + (line + offset) as f32 * cell.h;
+        let x_of = |col: usize| inner.left() + col as f32 * cell.w;
+        // Runs of text with one style, drawn as one string.
+        struct Run {
+            x: f32,
+            y: f32,
+            text: String,
+            fg: Color32,
+            bold: bool,
+            underline: bool,
+            strike: bool,
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        // The cell that would continue the last run.
+        let mut expect: Option<(i32, usize)> = None;
+        for ind in content.display_iter {
+            let (line, colx) = (ind.point.line.0, ind.point.column.0);
+            let cell_ = ind.cell;
+            if cell_.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let bold = cell_.flags.contains(Flags::BOLD);
+            let mut fg = palette::resolve(cell_.fg, colors, bold);
+            let mut bg = palette::resolve(cell_.bg, colors, false);
+            if cell_.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell_.flags.contains(Flags::DIM) {
+                fg = (fg.0 / 3 * 2, fg.1 / 3 * 2, fg.2 / 3 * 2);
+            }
+            let selected = selection.is_some_and(|r| r.contains(ind.point));
+            let wide = cell_.flags.contains(Flags::WIDE_CHAR);
+            let x = x_of(colx);
+            let y = y_of(line);
+            let w = if wide { cell.w * 2.0 } else { cell.w };
+            if selected {
+                painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, cell.h)), 0.0, c(col::SELECTION_BG));
+            } else if bg != default_bg {
+                painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, cell.h)), 0.0, Color32::from_rgb(bg.0, bg.1, bg.2));
+            }
+            if cell_.flags.contains(Flags::HIDDEN) {
+                continue;
+            }
+            let ch = cell_.c;
+            let fgc = Color32::from_rgb(fg.0, fg.1, fg.2);
+            let underline = cell_.flags.intersects(Flags::ALL_UNDERLINES);
+            let strike = cell_.flags.contains(Flags::STRIKEOUT);
+            let mut text = String::new();
+            text.push(ch);
+            if let Some(z) = cell_.zerowidth() {
+                text.extend(z);
+            }
+            // Extend the last run when this cell continues it (same row, next column, same style).
+            let single = !wide && text.chars().count() == 1;
+            let same_style = runs.last().is_some_and(|r| r.fg == fgc && r.bold == bold && r.underline == underline && r.strike == strike);
+            if single && same_style && expect == Some((line, colx)) {
+                runs.last_mut().unwrap().text.push_str(&text);
+                expect = Some((line, colx + 1));
+            } else if ch != ' ' || underline || strike {
+                runs.push(Run { x, y, text, fg: fgc, bold, underline, strike });
+                expect = single.then_some((line, colx + 1));
+            } else {
+                expect = None;
+            }
+        }
+        for r in runs {
+            let f = if r.bold { bold_font.clone() } else { font.clone() };
+            let ty = r.y + (cell.h - FONT_SIZE) / 2.0 - 1.0;
+            let galley = painter.layout_no_wrap(r.text.trim_end().to_string(), f, r.fg);
+            let width = galley.size().x.max(r.text.chars().count() as f32 * cell.w);
+            painter.galley(pos2(r.x, ty), galley, r.fg);
+            if r.underline {
+                painter.hline(r.x..=r.x + width, r.y + cell.h - 2.0, Stroke::new(1.0, r.fg));
+            }
+            if r.strike {
+                painter.hline(r.x..=r.x + width, r.y + cell.h / 2.0, Stroke::new(1.0, r.fg));
+            }
+        }
+        // Cursor.
+        let cur = content.cursor;
+        if cur.shape != CursorShape::Hidden && offset == 0 {
+            let x = x_of(cur.point.column.0);
+            let y = y_of(cur.point.line.0);
+            let r = Rect::from_min_size(pos2(x, y), vec2(cell.w, cell.h));
+            let cc = c(col::CURSOR);
+            if !focused {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, cc), egui::StrokeKind::Inside);
+            } else {
+                match cur.shape {
+                    CursorShape::Beam => {
+                        painter.rect_filled(Rect::from_min_size(r.min, vec2(2.0, cell.h)), 0.0, cc);
+                    }
+                    CursorShape::Underline => {
+                        painter.rect_filled(Rect::from_min_size(pos2(x, y + cell.h - 2.0), vec2(cell.w, 2.0)), 0.0, cc);
+                    }
+                    CursorShape::HollowBlock => {
+                        painter.rect_stroke(r, 0.0, Stroke::new(1.0, cc), egui::StrokeKind::Inside);
+                    }
+                    _ => {
+                        painter.rect_filled(r, 0.0, cc.gamma_multiply(0.7));
+                    }
+                }
+            }
+        }
+        // Scrolled up: a hint to go back.
+        if offset > 0 {
+            painter.text(pos2(rect.right() - 10.0, rect.top() + 8.0), Align2::RIGHT_TOP, format!("↑ {offset} lines (type to return)"), FontId::proportional(11.0), c(col::DIM));
+        }
+        if let Some(code) = t.exited() {
+            let msg = match code {
+                Some(0) => "Process exited. Press Enter to start it again.".to_string(),
+                Some(n) => format!("Process exited with code {n}. Press Enter to start it again."),
+                None => "Process ended. Press Enter to start it again.".to_string(),
+            };
+            let r = Rect::from_min_size(pos2(rect.left(), rect.bottom() - 26.0), vec2(rect.width(), 26.0));
+            painter.rect_filled(r, 0.0, c(col::WARN_BAR_BG));
+            painter.text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, msg, FontId::proportional(12.5), c(col::WARN));
+        }
+        out
+    }
+
+    /// One input event to the program. Returns whether something was sent.
+    fn input(t: &Terminal, ev: &Event, skip_text: &mut bool, out: &mut PaneOutput) -> bool {
+        let mac = cfg!(target_os = "macos");
+        match ev {
+            Event::Text(s) => {
+                if std::mem::take(skip_text) {
+                    return false;
+                }
+                t.write(s.as_bytes().to_vec());
+                true
+            }
+            Event::Ime(egui::ImeEvent::Commit(s)) => {
+                t.write(s.as_bytes().to_vec());
+                true
+            }
+            Event::Paste(s) => {
+                t.paste(s);
+                true
+            }
+            // ⌘C on a Mac copies; elsewhere Ctrl+C (which egui reads as Copy) copies a selection
+            // when there is one, and interrupts the program otherwise.
+            Event::Copy => {
+                let sel = t.term().lock().selection_to_string().filter(|s| !s.is_empty());
+                match sel {
+                    Some(s) => {
+                        out.copy = Some(s);
+                        t.term().lock().selection = None;
+                        false
+                    }
+                    None if !mac => {
+                        t.write(vec![0x03]);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Event::Cut => {
+                if !mac {
+                    t.write(vec![0x18]);
+                    return true;
+                }
+                false
+            }
+            Event::Key { key, pressed: true, modifiers, .. } => {
+                *skip_text = false;
+                // ⌘ keys are the app's (⌘V pastes, ⌘K clears like Terminal.app); never sent.
+                if modifiers.mac_cmd {
+                    if *key == Key::K {
+                        t.write(b"\x0c".to_vec());
+                        t.term().lock().grid_mut().clear_history();
+                        return true;
+                    }
+                    return false;
+                }
+                let Some(tk) = term_key(*key) else { return false };
+                let m = Mods { ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift };
+                let mode = t.mode();
+                match encode(tk, m, mode) {
+                    Some(bytes) => {
+                        if m.alt && matches!(tk, TermKey::Char(_)) {
+                            *skip_text = true;
+                        }
+                        t.write(bytes);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, focused: bool, cell: &Cell, out: &mut PaneOutput) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, c(col::HEADER_BG));
+        let mut x = rect.left() + 6.0;
+        let mut activate = None;
+        let mut close = None;
+        for (i, s) in self.sessions.iter().enumerate() {
+            let active = i == self.active;
+            let (mark, mark_color) = if s.error.is_some() {
+                ("✗", col::ERROR)
+            } else if s.attention == Some(StretchEnd::Waiting) {
+                ("?", col::WARN)
+            } else if s.attention.is_some() {
+                ("●", col::ACCENT)
+            } else if s.running() {
+                ("●", col::OK)
+            } else {
+                ("○", col::DIM)
+            };
+            let label = s.name.to_uppercase();
+            let galley = painter.layout_no_wrap(label.clone(), FontId::proportional(11.5), c(col::TEXT));
+            let w = galley.size().x + 44.0;
+            let tab = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
+            let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click());
+            if active {
+                painter.rect_filled(tab, 3.0, c(col::TAB_ACTIVE_BG));
+                if focused {
+                    painter.hline(tab.x_range(), tab.bottom() - 1.0, Stroke::new(2.0, c(col::ACCENT)));
+                }
+            } else if resp.hovered() {
+                painter.rect_filled(tab, 3.0, c(col::CURRENT_LINE_BG));
+            }
+            painter.text(pos2(tab.left() + 8.0, tab.center().y), Align2::LEFT_CENTER, mark, FontId::proportional(11.0), c(mark_color));
+            let text_color = if active { c(col::TEXT) } else { c(col::HEADER_FG) };
+            painter.galley(pos2(tab.left() + 22.0, tab.center().y - galley.size().y / 2.0), galley, text_color);
+            let close_rect = Rect::from_center_size(pos2(tab.right() - 11.0, tab.center().y), vec2(14.0, 14.0));
+            let over_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close_rect.contains(p));
+            if resp.hovered() || active {
+                painter.text(close_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), c(if over_close { col::TEXT } else { col::DIM }));
+            }
+            if resp.clicked() {
+                if over_close { close = Some(i) } else { activate = Some(i) }
+            }
+            x += w + 2.0;
+        }
+        // "+": new agent / terminal / dev server.
+        let plus = Rect::from_min_size(pos2(x + 2.0, rect.top() + 3.0), vec2(24.0, rect.height() - 6.0));
+        let plus_resp = ui.interact(plus, ui.scope_id().with("ai-plus"), Sense::click());
+        if plus_resp.hovered() {
+            painter.rect_filled(plus, 3.0, c(col::CURRENT_LINE_BG));
+        }
+        painter.text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(16.0), c(col::DIM));
+        if plus_resp.clicked() {
+            self.menu_open = !self.menu_open;
+            if self.menu_open {
+                self.services = Some(ai::services_for(&self.root, &self.config.services));
+            }
+        }
+        // ✗ Fix with AI on a terminal showing an error.
+        if self.sessions.get(self.active).is_some_and(|s| s.error.is_some()) {
+            let fix = Rect::from_min_size(pos2(rect.right() - 108.0, rect.top() + 4.0), vec2(100.0, rect.height() - 8.0));
+            let r = ui.interact(fix, ui.scope_id().with("ai-fix"), Sense::click());
+            painter.rect_filled(fix, 3.0, c(if r.hovered() { col::ACCENT_DIM } else { col::SEGMENT_BG }));
+            painter.text(fix.center(), Align2::CENTER_CENTER, "✗ Fix with AI", FontId::proportional(11.5), c(col::ERROR));
+            if r.clicked() {
+                out.run_command = Some("ai.fixTerminalError");
+            }
+        }
+        if let Some(i) = activate {
+            self.active = i;
+            out.clicked = true;
+        }
+        if let Some(i) = close {
+            self.active = i;
+            self.close_active();
+        }
+        if self.menu_open {
+            self.menu(ui, plus, cell);
+        }
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, plus: Rect, cell: &Cell) {
+        let at = plus.left_bottom();
+        let mut items: Vec<(String, Option<String>, Action)> = vec![];
+        items.push((format!("New {}", self.config.command), None, Action::Agent(self.config.command.clone(), self.config.args.clone())));
+        for a in &self.config.agents {
+            items.push((format!("New {}", a.name), None, Action::Agent(a.command.clone(), a.args.clone())));
+        }
+        items.push(("New terminal".into(), Some("Alt+`".into()), Action::Terminal));
+        for s in self.services.clone().unwrap_or_default() {
+            let running = self.sessions.iter().any(|o| matches!(&o.kind, Kind::Service { command } if *command == s.command) && o.cwd == s.cwd);
+            items.push((format!("{} Run {}", if running { "●" } else { "▶" }, s.name), Some(s.command.clone()), Action::Service(s)));
+        }
+        let mut chosen = None;
+        let area = egui::Area::new(ui.scope_id().with("ai-menu")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).fill(c(col::PANEL_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).show(ui, |ui| {
+                ui.set_min_width(260.0);
+                for (i, (label, hint, _)) in items.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 3.0, c(col::SELECTION_BG));
+                    }
+                    ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c(col::TEXT));
+                    if let Some(h) = hint {
+                        ui.painter().text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, h, FontId::monospace(11.0), c(col::DIM));
+                    }
+                    if resp.clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            });
+        });
+        // A click outside closes the menu (the "+" itself toggles it).
+        let outside = ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !plus.contains(p)));
+        if outside && chosen.is_none() {
+            self.menu_open = false;
+        }
+        if let Some(i) = chosen {
+            self.menu_open = false;
+            let size = self.current_size();
+            self.started = true;
+            match items.swap_remove(i).2 {
+                Action::Agent(cmd, args) => self.add_agent(cmd, args, size, cell),
+                Action::Terminal => {
+                    let n = self.sessions.iter().filter(|s| s.kind == Kind::Terminal).count();
+                    let name = if n == 0 { "terminal".to_string() } else { format!("terminal {}", n + 1) };
+                    self.add(name, Kind::Terminal, self.root.clone(), size, cell);
+                }
+                Action::Service(s) => {
+                    // Running already: show its tab instead of a second copy.
+                    if let Some(i) = self.sessions.iter().position(|o| matches!(&o.kind, Kind::Service { command } if *command == s.command) && o.cwd == s.cwd) {
+                        self.active = i;
+                    } else {
+                        self.add(s.name.clone(), Kind::Service { command: s.command.clone() }, s.cwd.clone(), size, cell);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn open_menu(&mut self) {
+        self.menu_open = true;
+        self.services = Some(ai::services_for(&self.root, &self.config.services));
+    }
+}
+
+enum Action {
+    Agent(String, Vec<String>),
+    Terminal,
+    Service(Service),
+}
+
+fn term_key(k: Key) -> Option<TermKey> {
+    Some(match k {
+        Key::Enter => TermKey::Enter,
+        Key::Backspace => TermKey::Backspace,
+        Key::Tab => TermKey::Tab,
+        Key::Escape => TermKey::Escape,
+        Key::ArrowUp => TermKey::Up,
+        Key::ArrowDown => TermKey::Down,
+        Key::ArrowLeft => TermKey::Left,
+        Key::ArrowRight => TermKey::Right,
+        Key::Home => TermKey::Home,
+        Key::End => TermKey::End,
+        Key::PageUp => TermKey::PageUp,
+        Key::PageDown => TermKey::PageDown,
+        Key::Insert => TermKey::Insert,
+        Key::Delete => TermKey::Delete,
+        Key::F1 => TermKey::F(1),
+        Key::F2 => TermKey::F(2),
+        Key::F3 => TermKey::F(3),
+        Key::F4 => TermKey::F(4),
+        Key::F5 => TermKey::F(5),
+        Key::F6 => TermKey::F(6),
+        Key::F7 => TermKey::F(7),
+        Key::F8 => TermKey::F(8),
+        Key::F9 => TermKey::F(9),
+        Key::F10 => TermKey::F(10),
+        Key::F11 => TermKey::F(11),
+        Key::F12 => TermKey::F(12),
+        Key::Space => TermKey::Char(' '),
+        other => {
+            let name = crate::keys::key_name(other);
+            let mut chars = name.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            TermKey::Char(ch)
+        }
+    })
+}
+
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}

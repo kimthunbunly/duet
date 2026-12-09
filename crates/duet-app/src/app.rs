@@ -2,6 +2,7 @@
 //! commands, modals (picker, palette, go to line, confirm). Port of copane's `app/App.tsx`,
 //! `app/workspace.ts`, `keymap/appKeymap.ts` and the matching parts of `keymap/commands.ts`.
 
+use crate::ai_pane::AiPane;
 use crate::editor_view::{self, EditorView};
 use crate::keys::key_string;
 use crate::style::c;
@@ -92,6 +93,7 @@ pub struct CopaneApp {
     /// Closing for real (after the unsaved-changes question).
     allow_close: bool,
     title: String,
+    ai: AiPane,
 }
 
 impl CopaneApp {
@@ -100,7 +102,9 @@ impl CopaneApp {
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let tree = TreeModel::new(&root, config.tree.show_ignored);
+        let ai = AiPane::new(root.clone(), config.ai.clone(), cc.egui_ctx.clone());
         let mut app = Self {
+            ai,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -279,6 +283,38 @@ impl CopaneApp {
             | "edit.duplicateLineUp" | "edit.duplicateLineDown" | "edit.toggleComment" | "edit.addComment" | "edit.removeComment"
             | "edit.trimWhitespace" => self.run_edit(id, ctx),
             "app.help" => self.modal = Some(Modal::Palette { query: String::new(), selected: 0 }),
+            "ai.newAgent" | "ai.run" => {
+                self.ai_visible = true;
+                self.ai.open_menu();
+            }
+            "ai.newTerminal" => {
+                self.ai_visible = true;
+                self.ai.new_terminal();
+                self.focus = Focus::Ai;
+            }
+            "ai.nextAgent" => self.ai.cycle(1),
+            "ai.prevAgent" => self.ai.cycle(-1),
+            "ai.closeAgent" => self.ai.close_active(),
+            "ai.copySelection" => match self.ai.selection_text() {
+                Some(t) => ctx.copy_text(t),
+                None => self.notify("Nothing selected: drag in the AI pane to select", NoticeKind::Info),
+            },
+            "ai.sendContext" => self.send_context(None),
+            "ai.explain" => self.send_context(Some("Explain what this code does and anything surprising about it.")),
+            "ai.fix" => self.send_context(Some("Find bugs in this code and fix them. Keep the change minimal and explain it.")),
+            "ai.tests" => self.send_context(Some("Write tests for this code next to the existing tests, then run them.")),
+            "ai.fixTerminalError" => match self.ai.terminal_error() {
+                Some((tab, err)) => {
+                    let prompt = duet_core::ai::format_terminal_error(&err, &self.root, &tab);
+                    self.ai_visible = true;
+                    if self.ai.send_to_agent("", Some(&prompt), false) {
+                        self.focus = Focus::Ai;
+                    } else {
+                        self.notify("The AI terminal is not running", NoticeKind::Warn);
+                    }
+                }
+                None => self.notify("No terminal shows an error", NoticeKind::Info),
+            },
             other => {
                 let title = commands::title(other).unwrap_or(other);
                 self.notify(format!("\"{title}\" is not ported yet (see PLAN.md)"), NoticeKind::Info);
@@ -316,6 +352,40 @@ impl CopaneApp {
                 let comment = line_comment_for(b.extension());
                 crate::line_ops::run(&mut b.text, id, comment);
             }
+        }
+    }
+
+    /// Ctrl+L: the file (or selected lines) as an @-mention plus the snippet, typed into the agent.
+    /// With an instruction it is submitted too.
+    fn send_context(&mut self, instruction: Option<&str>) {
+        let Some(b) = self.buffers.active() else {
+            self.notify("No file open", NoticeKind::Warn);
+            return;
+        };
+        let sel = b.text.primary();
+        let range = (!sel.is_empty()).then(|| {
+            let text = b.text.slice(sel.start(), sel.end());
+            let start = b.text.pos_to_line_col(sel.start()).0 + 1;
+            let body = text.strip_suffix('\n').unwrap_or(&text);
+            (start, start + body.matches('\n').count(), text)
+        });
+        let ctx = duet_core::ai::format_context(&b.rel_path, range.as_ref().map(|(a, z, t)| (*a, *z, t.as_str())));
+        if self.config.editor.save_before_ai {
+            self.buffers.save_all();
+        }
+        self.ai_visible = true;
+        let mut typed = ctx.reference;
+        let mut pasted = ctx.snippet;
+        if let Some(i) = instruction {
+            match pasted.as_mut() {
+                Some(p) => p.push_str(i),
+                None => typed.push_str(i),
+            }
+        }
+        if self.ai.send_to_agent(&typed, pasted.as_deref(), instruction.is_some()) {
+            self.focus = Focus::Ai;
+        } else {
+            self.notify("The AI terminal is not running", NoticeKind::Warn);
         }
     }
 
@@ -404,6 +474,8 @@ impl CopaneApp {
         self.buffers = BufferStore::new(&root);
         self.watcher = FileWatcher::start(&root, ctx.clone()).ok();
         self.forget_file_list();
+        self.ai.shutdown();
+        self.ai = AiPane::new(root.clone(), self.config.ai.clone(), ctx.clone());
         self.root = root;
         self.focus = Focus::Tree;
     }
@@ -743,21 +815,36 @@ impl CopaneApp {
         }
     }
 
-    fn ai_panel(&mut self, ui: &mut egui::Ui) {
-        let focused = self.focus == Focus::Ai;
-        header(ui, &format!("AI · {}", self.config.ai.command), focused);
-        let rect = ui.available_rect_before_wrap();
-        let resp = ui.allocate_rect(rect, Sense::click());
-        ui.painter().rect_filled(rect, 0.0, c(col::AI_BG));
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            format!("The AI terminal ({}) arrives in phase 4.", self.config.ai.command),
-            FontId::monospace(13.0),
-            c(col::DIM),
-        );
-        if resp.clicked() {
+    fn ai_panel(&mut self, ui: &mut egui::Ui, events: &[Event]) {
+        let focused = self.focus == Focus::Ai && self.modal.is_none();
+        let out = self.ai.show(ui, focused, events);
+        if out.clicked {
             self.focus = Focus::Ai;
+            if self.config.editor.save_before_ai {
+                self.buffers.save_all();
+            }
+        }
+        if let Some(text) = out.copy {
+            ui.ctx().copy_text(text);
+        }
+        if let Some((msg, warn)) = out.notice {
+            self.notify(msg, if warn { NoticeKind::Warn } else { NoticeKind::Info });
+        }
+        if let Some((path, line, col)) = out.open_file {
+            if path.is_file() {
+                self.open_file(&path);
+                if let Some(b) = self.buffers.active_mut() {
+                    let pos = b.text.line_col_to_pos(line.saturating_sub(1), col.saturating_sub(1));
+                    b.text.set_caret(pos);
+                    let lh = (self.config.editor.font_size * 1.45).round();
+                    b.scroll.1 = (line as f32 - 10.0).max(0.0) * lh;
+                }
+            } else {
+                self.notify(format!("No such file: {}", path.display()), NoticeKind::Warn);
+            }
+        }
+        if let Some(id) = out.run_command {
+            self.run(id, ui.ctx());
         }
     }
 
@@ -998,7 +1085,11 @@ impl eframe::App for CopaneApp {
         if self.focus == Focus::Tree && self.modal.is_none() {
             self.tree_keys(&events);
         }
-        let editor_events = if self.focus == Focus::Editor { events } else { vec![] };
+        let (editor_events, ai_events) = match self.focus {
+            Focus::Editor => (events, vec![]),
+            Focus::Ai => (vec![], events),
+            Focus::Tree => (vec![], vec![]),
+        };
 
         let status = Frame::new().fill(c(col::STATUS_BG));
         egui::Panel::bottom("status").exact_size(24.0).frame(status).show(ui, |ui| self.status_bar(ui));
@@ -1014,7 +1105,7 @@ impl eframe::App for CopaneApp {
             let w = ui.available_width();
             let p = egui::Panel::right("ai").resizable(true).frame(panel);
             let p = if show_editor { p.default_size(w * 0.42) } else { p.exact_size(w) };
-            p.show(ui, |ui| self.ai_panel(ui));
+            p.show(ui, |ui| self.ai_panel(ui, &ai_events));
         }
         if show_editor {
             egui::CentralPanel::default().frame(Frame::new().fill(c(col::BG))).show(ui, |ui| self.editor_area(ui, &editor_events));

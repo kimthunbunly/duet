@@ -66,12 +66,18 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 - Auto indent, auto closing brackets, word wrap, indent guides, bracket match, word occurrences.
 - Reload from disk, conflict bar (merge both / compare / use disk / keep mine), `merge.ts` three-way merge.
 
-### Phase 4: AI pane (port of `ai/TerminalPane.tsx`, `AgentProcess.ts`, `sendToAgent.ts`, `services.ts`)
+### Phase 4: AI pane ✅ (port of `ai/TerminalPane.tsx`, `AgentProcess.ts`, `sendToAgent.ts`, `services.ts`)
 - `duet-term`: PTY spawn of `ai.command`, alacritty_terminal grid, renderer in egui, input encoding,
   resize, scrollback, selection + copy, links (`file:line`, URLs).
 - Tabs: agents, shell terminals, dev servers (package.json dev scripts, compose); error detection (✗).
 - Ctrl+L send context (`@file#L10-20` + snippet), save-before-AI, notify when the AI finishes.
-- Claude session resume across restarts.
+- Claude session ids per tab (`--session-id`, `--resume` when the conversation exists).
+- Done: `duet-term` on alacritty_terminal's PTY + event loop; colours, bold, wide chars, cursor
+  shapes, selection (drag, double-click word, right-click copy / paste), wheel (scrollback,
+  mouse reporting, alternate scroll), ⌘K clear, Option as Meta, Shift+Enter newline, `+` menu
+  (agents, terminal, detected dev servers), ✗ errors + "Fix with AI", finished / waiting alerts
+  (notice + system notification), ⌘/Alt-click links, exited programs restart on Enter.
+- Deferred: agents in git worktrees + merge modal (→ phase 6), restoring tabs after a restart (→ phase 8).
 
 ### Phase 5: AI review loop (port of `ai/turns.ts`, `ai/review.ts`, `askAi.ts`, watcher flow)
 - File watcher → reload clean buffers (undoable), flash changed lines, conflict for dirty ones.

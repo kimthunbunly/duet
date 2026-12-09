@@ -14,6 +14,11 @@ pub fn install(ctx: &egui::Context) {
         "caskaydia".into(),
         Arc::new(FontData::from_static(include_bytes!("../assets/fonts/CaskaydiaMonoNerdFont-Regular.ttf"))),
     );
+    fonts.font_data.insert(
+        "caskaydia-bold".into(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/CaskaydiaMonoNerdFont-Bold.ttf"))),
+    );
+    fonts.families.insert(FontFamily::Name("mono-bold".into()), vec!["caskaydia-bold".into(), "caskaydia".into()]);
     // Code and the terminal use Caskaydia; UI text keeps egui's proportional font, falling back
     // to Caskaydia for icon glyphs.
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "caskaydia".into());

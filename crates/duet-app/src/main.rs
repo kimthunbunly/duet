@@ -1,5 +1,6 @@
 //! Duet: copane as a desktop app. `duet [folder | file]`, like VS Code's `code`.
 
+mod ai_pane;
 mod app;
 mod editor_view;
 mod keys;

@@ -1,5 +1,6 @@
 //! duet-core: the UI-free logic of copane (config, theme, files, buffers, keymap).
 
+pub mod ai;
 pub mod buffers;
 pub mod commands;
 pub mod config;
