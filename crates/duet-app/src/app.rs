@@ -187,6 +187,8 @@ pub struct CopaneApp {
     /// A tree row being dragged (to move it into a folder).
     tree_drag: Option<PathBuf>,
     search: search::SearchPanel,
+    /// How many of the picker's rows are recent files.
+    picker_recent: usize,
 }
 
 impl CopaneApp {
@@ -222,6 +224,7 @@ impl CopaneApp {
             recent_new_tab: false,
             tree_drag: None,
             search: search::SearchPanel::default(),
+            picker_recent: 0,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -1147,6 +1150,7 @@ impl CopaneApp {
         let mut run_cmd: Option<String> = None;
         let mut open: Option<PathBuf> = None;
         let mut confirm: Option<ConfirmAction> = None;
+        let mut picker_mode: Option<(char, String)> = None;
         let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
         let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
@@ -1161,34 +1165,58 @@ impl CopaneApp {
                 ui.set_width(width);
                 match &mut modal {
                     Modal::Picker { query, selected, results, for_query } => {
-                        let r = ui.add(egui::TextEdit::singleline(query).hint_text("Go to file").desired_width(f32::INFINITY));
+                        let r = ui.add(egui::TextEdit::singleline(query).hint_text("File name · @symbol · :line · #project symbol").desired_width(f32::INFINITY));
                         r.request_focus();
-                        match &file_list {
-                            None => {
-                                ui.label(RichText::new("Listing files…").color(c(col::DIM)));
-                                ui.ctx().request_repaint_after(Duration::from_millis(50));
-                            }
-                            Some(list) => {
-                                if for_query.as_deref() != Some(query.as_str()) {
-                                    *results = fuzzy_filter(query, &list.files, 200);
-                                    *for_query = Some(query.clone());
-                                    *selected = 0;
+                        // copane's modes: @ symbols in this file, : go to line, # project symbols.
+                        if let Some(c) = query.chars().next().filter(|c| matches!(c, '@' | ':' | '#')) {
+                            picker_mode = Some((c, query[1..].to_string()));
+                        } else {
+                            match &file_list {
+                                None => {
+                                    ui.label(RichText::new("Indexing…").color(c(col::DIM)));
+                                    ui.ctx().request_repaint_after(Duration::from_millis(50));
                                 }
-                                step(selected, results.len(), up, down);
-                                list_rows(ui, results.len(), *selected, |i| {
-                                    let m = &results[i];
-                                    let path = &list.files[m.index];
-                                    (highlighted(path, &m.positions), String::new())
-                                })
-                                .inspect(|&i| {
-                                    *selected = i;
-                                    open = Some(self.root.join(&list.files[results[i].index]));
-                                });
-                                if enter && let Some(m) = results.get(*selected) {
-                                    open = Some(self.root.join(&list.files[m.index]));
-                                }
-                                if list.truncated {
-                                    ui.label(RichText::new("Only the first 50,000 files are listed").color(c(col::DIM)));
+                                Some(list) => {
+                                    if for_query.as_deref() != Some(query.as_str()) {
+                                        if query.is_empty() {
+                                            // Recently opened files first (not the current one), then the rest.
+                                            let active = self.buffers.active().map(|b| b.path.clone());
+                                            let index: std::collections::HashMap<&str, usize> = list.files.iter().enumerate().map(|(i, f)| (f.as_str(), i)).collect();
+                                            let recent: Vec<usize> = self
+                                                .buffers
+                                                .recent()
+                                                .iter()
+                                                .filter(|p| Some(*p) != active.as_ref())
+                                                .filter_map(|p| p.strip_prefix(&self.root).ok())
+                                                .filter_map(|r| index.get(r.to_string_lossy().replace('\\', "/").as_str()).copied())
+                                                .collect();
+                                            let rest = (0..list.files.len()).filter(|i| !recent.contains(i));
+                                            *results = recent.iter().copied().chain(rest).take(200).map(|index| FuzzyMatch { index, score: 0.0, positions: vec![] }).collect();
+                                            self.picker_recent = recent.len();
+                                        } else {
+                                            *results = fuzzy_filter(query, &list.files, 200);
+                                            self.picker_recent = 0;
+                                        }
+                                        *for_query = Some(query.clone());
+                                        *selected = 0;
+                                    }
+                                    let n_recent = self.picker_recent;
+                                    step(selected, results.len(), up, down);
+                                    list_rows(ui, results.len(), *selected, |i| {
+                                        let m = &results[i];
+                                        let path = &list.files[m.index];
+                                        (highlighted(path, &m.positions), if i < n_recent { "recent".to_string() } else { String::new() })
+                                    })
+                                    .inspect(|&i| {
+                                        *selected = i;
+                                        open = Some(self.root.join(&list.files[results[i].index]));
+                                    });
+                                    if enter && let Some(m) = results.get(*selected) {
+                                        open = Some(self.root.join(&list.files[m.index]));
+                                    }
+                                    let shown = if query.is_empty() { list.files.len() } else { results.len() };
+                                    let trunc = if list.truncated { " (index truncated)" } else { "" };
+                                    ui.label(RichText::new(format!("{shown} of {} files{trunc}   @ symbols · : line · # project symbols", list.files.len())).size(11.5).color(c(col::DIM)));
                                 }
                             }
                         }
@@ -1336,7 +1364,33 @@ impl CopaneApp {
                 }
             });
         });
+        if let Some((mode, rest)) = picker_mode {
+            self.modal = None;
+            match mode {
+                ':' => {
+                    if self.buffers.active().is_some() {
+                        self.modal = Some(Modal::GotoLine { text: rest });
+                    }
+                }
+                '@' => {
+                    self.run("file.symbolInFile", ctx);
+                    if let Some(Modal::Locations { query, .. }) = &mut self.modal {
+                        *query = rest;
+                    }
+                }
+                _ => {
+                    self.run("file.symbolInProject", ctx);
+                    if let Some(Modal::WsSymbols { query, .. }) = &mut self.modal {
+                        *query = rest;
+                    }
+                }
+            }
+            return;
+        }
         if let Some(p) = open {
+            if matches!(modal, Modal::Picker { .. }) {
+                self.record_jump();
+            }
             self.open_file(&p);
             close = true;
         }

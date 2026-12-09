@@ -79,6 +79,7 @@ const GLOBAL: &[(&str, &str)] = &[
     ("ctrl+shift+t", "buffer.reopenClosed"),
     ("ctrl+t", "file.symbolInProject"),
     ("ctrl+shift+o", "file.symbolInFile"),
+    ("ctrl+o", "file.symbolInFile"),
     ("alt+1", "buffer.goto1"),
     ("alt+2", "buffer.goto2"),
     ("alt+3", "buffer.goto3"),

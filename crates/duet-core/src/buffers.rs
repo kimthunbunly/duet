@@ -95,11 +95,27 @@ pub struct BufferStore {
     next_id: BufferId,
     /// Recently closed paths, for Ctrl+Shift+T.
     closed: Vec<PathBuf>,
+    /// Files shown, most recent first (closed ones too), for Ctrl+P.
+    recent: Vec<PathBuf>,
 }
 
 impl BufferStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), buffers: vec![], active: None, next_id: 1, closed: vec![] }
+        Self { root: root.into(), buffers: vec![], active: None, next_id: 1, closed: vec![], recent: vec![] }
+    }
+
+    fn set_active(&mut self, id: Option<BufferId>) {
+        self.active = id;
+        if let Some(p) = id.and_then(|id| self.by_id(id)).map(|b| b.path.clone()) {
+            self.recent.retain(|r| *r != p);
+            self.recent.insert(0, p);
+            self.recent.truncate(100);
+        }
+    }
+
+    /// Files shown, most recent first (including closed ones).
+    pub fn recent(&self) -> &[PathBuf] {
+        &self.recent
     }
 
     pub fn root(&self) -> &Path {
@@ -141,9 +157,9 @@ impl BufferStore {
     pub fn open_preview(&mut self, source: &Path) -> BufferId {
         let abs = self.abs(source);
         let path = preview_path(&abs);
-        if let Some(b) = self.buffers.iter().find(|b| b.path == path) {
-            self.active = Some(b.id);
-            return b.id;
+        if let Some(id) = self.buffers.iter().find(|b| b.path == path).map(|b| b.id) {
+            self.set_active(Some(id));
+            return id;
         }
         let id = self.add_blank(path, BufKind::Preview { source: abs.clone() });
         // Breadcrumbs show the source's folders.
@@ -182,7 +198,7 @@ impl BufferStore {
             saved_version,
             scroll: (0.0, 0.0),
         });
-        self.active = Some(id);
+        self.set_active(Some(id));
         id
     }
 
@@ -191,9 +207,9 @@ impl BufferStore {
             return Ok(self.open_preview(&source));
         }
         let abs = self.abs(path);
-        if let Some(b) = self.buffers.iter().find(|b| b.path == abs) {
-            self.active = Some(b.id);
-            return Ok(b.id);
+        if let Some(id) = self.buffers.iter().find(|b| b.path == abs).map(|b| b.id) {
+            self.set_active(Some(id));
+            return Ok(id);
         }
         if is_image_path(&abs) {
             if !abs.exists() {
@@ -239,13 +255,13 @@ impl BufferStore {
             saved_version,
             scroll: (0.0, 0.0),
         });
-        self.active = Some(id);
+        self.set_active(Some(id));
         Ok(id)
     }
 
     pub fn activate(&mut self, id: BufferId) {
         if self.by_id(id).is_some() {
-            self.active = Some(id);
+            self.set_active(Some(id));
         }
     }
 
@@ -260,7 +276,8 @@ impl BufferStore {
             self.closed.remove(0);
         }
         if self.active == Some(id) {
-            self.active = self.buffers.get(i.saturating_sub(1)).or(self.buffers.first()).map(|b| b.id);
+            let next = self.buffers.get(i.saturating_sub(1)).or(self.buffers.first()).map(|b| b.id);
+            self.set_active(next);
         }
     }
 
@@ -276,12 +293,12 @@ impl BufferStore {
             return;
         }
         let i = self.active.and_then(|id| self.buffers.iter().position(|b| b.id == id)).unwrap_or(0) as isize;
-        self.active = Some(self.buffers[((i + delta) % n + n) as usize % n as usize].id);
+        self.set_active(Some(self.buffers[((i + delta) % n + n) as usize % n as usize].id));
     }
 
     pub fn goto_index(&mut self, index: usize) {
         if let Some(b) = self.buffers.get(index) {
-            self.active = Some(b.id);
+            self.set_active(Some(b.id));
         }
     }
 
@@ -610,5 +627,19 @@ mod tests {
         assert_eq!(s.by_id(p).unwrap().name, "Preview DOC.md");
         s.path_deleted(&d.path().join("DOC.md"));
         assert!(s.by_id(p).is_none());
+    }
+
+    #[test]
+    fn recent_files_most_recent_first() {
+        let d = fixture(&[("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")]);
+        let mut s = BufferStore::new(d.path());
+        let a = s.open(&d.path().join("a.txt")).unwrap();
+        s.open(&d.path().join("b.txt")).unwrap();
+        let c = s.open(&d.path().join("c.txt")).unwrap();
+        s.activate(a);
+        s.close(c);
+        let names: Vec<String> = s.recent().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        // a was shown last; closed files stay listed.
+        assert_eq!(names, vec!["a.txt", "c.txt", "b.txt"]);
     }
 }

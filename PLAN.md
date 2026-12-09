@@ -163,7 +163,7 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
 7. ✅ Ask-AI actions type the prompt without submitting, copane's wording; quick fix offers
    "Ask AI to fix".
 8. ✅ Committing accepts AI changes (review follows git).
-9. Ctrl+P `@` / `#` / `:` modes, recent files first, `ctrl+o` symbols, regex symbol fallback.
+9. ✅ Ctrl+P `@` / `#` / `:` modes, recent files first, `ctrl+o` symbols, regex symbol fallback.
 10. Mouse: Ctrl/Alt-click definition, gutter click / drag selects lines, marker click peeks,
     middle-click closes tabs, wheel over tabs cycles.
 11. AI pane: copy on mouse release, clicks forwarded to the CLI, the last agent can't be closed,
