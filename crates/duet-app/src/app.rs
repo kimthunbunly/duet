@@ -14,6 +14,7 @@ mod nav;
 mod formatting;
 mod workspace;
 mod agents;
+mod search;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
 
@@ -45,13 +46,15 @@ pub enum Focus {
     Find,
     /// The source control panel (its commit message).
     Scm,
+    /// The sidebar's SEARCH tab.
+    Search,
 }
 
 impl Focus {
     fn layer(self) -> Layer {
         match self {
             Focus::Tree => Layer::Tree,
-            Focus::Editor | Focus::Find | Focus::Scm => Layer::Editor,
+            Focus::Editor | Focus::Find | Focus::Scm | Focus::Search => Layer::Editor,
             Focus::Ai => Layer::Ai,
         }
     }
@@ -91,6 +94,8 @@ enum ConfirmAction {
     /// After a merge: remove the worktree and branch and close the tab, or keep them.
     MergedRemove(u64, PathBuf, String),
     MergedKeep(u64, String),
+    /// The SEARCH tab's Replace all.
+    SearchReplaceAll,
 }
 
 enum Modal {
@@ -180,6 +185,7 @@ pub struct CopaneApp {
     recent_new_tab: bool,
     /// A tree row being dragged (to move it into a folder).
     tree_drag: Option<PathBuf>,
+    search: search::SearchPanel,
 }
 
 impl CopaneApp {
@@ -214,6 +220,7 @@ impl CopaneApp {
             closed: false,
             recent_new_tab: false,
             tree_drag: None,
+            search: search::SearchPanel::default(),
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -324,11 +331,15 @@ impl CopaneApp {
             }
             "view.toggleSidebar" => {
                 self.tree_visible = !self.tree_visible;
-                if !self.tree_visible && self.focus == Focus::Tree {
+                if !self.tree_visible && matches!(self.focus, Focus::Tree | Focus::Scm | Focus::Search) {
                     self.focus = Focus::Editor;
                 }
             }
+            "search.files" => self.open_search(false),
+            "search.replace" => self.open_search(true),
             "focus.tree" => {
+                // From the SEARCH tab: back to FILES.
+                self.git.sidebar = git::Sidebar::Files;
                 self.tree_visible = true;
                 self.maximized = None;
                 self.focus = Focus::Tree;
@@ -621,6 +632,7 @@ impl CopaneApp {
             | ConfirmAction::MergedKeep(..)) => self.worktree_confirm(a, ctx),
             ConfirmAction::Publish(b) => self.publish(b),
             ConfirmAction::ForceDeleteBranch(b) => self.force_delete_branch(b),
+            ConfirmAction::SearchReplaceAll => self.search_replace_all(),
         }
     }
 
@@ -662,6 +674,10 @@ impl CopaneApp {
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     skip_text = false;
                     if is_modifier_only(*key) {
+                        continue;
+                    }
+                    if self.focus == Focus::Search && search::panel_owns(*key, *modifiers) {
+                        rest.push(ev);
                         continue;
                     }
                     let ks = key_string(*key, *modifiers);
@@ -1498,7 +1514,7 @@ impl eframe::App for CopaneApp {
                 (self.git_peek_keys(ev, &ctx), vec![])
             }
             Focus::Ai => (vec![], events),
-            Focus::Tree | Focus::Find | Focus::Scm => (vec![], vec![]),
+            Focus::Tree | Focus::Find | Focus::Scm | Focus::Search => (vec![], vec![]),
         };
 
         let chrome = Frame::new().fill(c(col::CHROME_BG));

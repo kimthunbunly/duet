@@ -43,6 +43,7 @@ pub enum Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sidebar {
     Files,
+    Search,
     Changes,
 }
 

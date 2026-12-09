@@ -444,6 +444,58 @@ pub fn replace_in_text(text: &str, opts: &SearchOptions, replacement: &str) -> R
     Ok(replace_lines(&m, text, replacement, None))
 }
 
+/// As `replace_in_text`, but only on the 0-based lines in `only` (`None`: every line), and
+/// skipping the lines in `skip` (matches the user hid).
+pub fn replace_in_text_lines(
+    text: &str,
+    opts: &SearchOptions,
+    replacement: &str,
+    only: Option<&[usize]>,
+    skip: &[usize],
+) -> Result<(String, usize), String> {
+    let m = Matcher::new(opts)?;
+    if skip.is_empty() {
+        return Ok(replace_lines(&m, text, replacement, only));
+    }
+    let lines: Vec<usize> = match only {
+        Some(o) => o.iter().copied().filter(|l| !skip.contains(l)).collect(),
+        None => (0..text.split('\n').count()).filter(|l| !skip.contains(l)).collect(),
+    };
+    Ok(replace_lines(&m, text, replacement, Some(&lines)))
+}
+
+/// What one match becomes: `replacement` with `$1` / `${name}` expanded in regex mode.
+pub fn preview_replacement(opts: &SearchOptions, matched: &str, replacement: &str) -> String {
+    if !opts.regex {
+        return replacement.to_string();
+    }
+    match Matcher::new(opts) {
+        Ok(m) => match m.re.captures(matched) {
+            Some(caps) => {
+                let mut out = String::new();
+                caps.expand(replacement, &mut out);
+                out
+            }
+            None => replacement.to_string(),
+        },
+        Err(_) => replacement.to_string(),
+    }
+}
+
+/// The files field ("src/**, !*.test.ts"): comma separated; `!` excludes. Returns (include, exclude).
+pub fn parse_globs(field: &str) -> (Vec<String>, Vec<String>) {
+    let mut include = vec![];
+    let mut exclude = vec![];
+    for g in field.split(',').map(str::trim).filter(|g| !g.is_empty()) {
+        match g.strip_prefix('!') {
+            Some(x) if !x.trim().is_empty() => exclude.push(x.trim().to_string()),
+            Some(_) => {}
+            None => include.push(g.to_string()),
+        }
+    }
+    (include, exclude)
+}
+
 /// Rewrite files on disk. Only the lines listed in each `FileMatches` are touched (so callers can
 /// drop files or lines from a search's results to replace a selection), and every match on those
 /// lines is replaced, re-matched against the current file. A file whose length, mtime or content
@@ -707,5 +759,28 @@ mod tests {
         assert_eq!(rep.skipped, vec![d.0.join("a.txt")]);
         assert_eq!(d.read("a.txt"), "foo changed\n");
         assert_eq!(d.read("b.txt"), "bar\n");
+    }
+
+    #[test]
+    fn globs_field() {
+        let (i, e) = parse_globs(" src/**, !*.test.ts ,, ! ,lib");
+        assert_eq!(i, vec!["src/**", "lib"]);
+        assert_eq!(e, vec!["*.test.ts"]);
+    }
+
+    #[test]
+    fn replace_on_some_lines() {
+        let o = opts("a");
+        let (t, n) = replace_in_text_lines("a\na\na\n", &o, "b", Some(&[0, 2]), &[]).unwrap();
+        assert_eq!((t.as_str(), n), ("b\na\nb\n", 2));
+        let (t, n) = replace_in_text_lines("a\r\na\r\na", &o, "b", None, &[1]).unwrap();
+        assert_eq!((t.as_str(), n), ("b\r\na\r\nb", 2));
+    }
+
+    #[test]
+    fn previews_regex_groups() {
+        let o = SearchOptions { query: r"(\w+)=(\d)".into(), regex: true, ..Default::default() };
+        assert_eq!(preview_replacement(&o, "x=1", "$2:$1"), "1:x");
+        assert_eq!(preview_replacement(&opts("x"), "x", "$1"), "$1");
     }
 }

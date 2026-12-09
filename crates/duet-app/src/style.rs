@@ -128,6 +128,18 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str, on: bool) -> egui:
     resp
 }
 
+/// A small text toggle ("Aa", ".*"), as `icon_button`.
+pub fn icon_button_text(ui: &mut egui::Ui, label: &str, tip: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+    let resp = resp.on_hover_text(tip);
+    if resp.hovered() || on {
+        ui.painter().rect_filled(rect, RADIUS_CONTROL, c(if on { ui::ACCENT_DIM } else { ui::HOVER_BG }));
+    }
+    let color = if resp.hovered() || on { c(ui::TEXT) } else { c(ui::DIM) };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(12.5), color);
+    resp
+}
+
 /// Draws a shortcut ("⌘K S", "Ctrl+Shift+P") as key caps ending at `right`; returns their width.
 pub fn keycaps(painter: &egui::Painter, right: f32, cy: f32, keys: &str) -> f32 {
     let mut x = right;

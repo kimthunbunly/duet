@@ -131,7 +131,10 @@ impl CopaneApp {
         ui.painter().rect_filled(rect, 0.0, c(col::CHROME_BG));
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c(col::DIVIDER)));
         let k = |a: &Self, id: &str| a.keymap.shortcut_for(id).map(|s| format!(" ({s})")).unwrap_or_default();
-        let mut items: Vec<(Sidebar, &str, String, usize, Color32)> = vec![(Sidebar::Files, icon::FILES, format!("Explorer{}", k(self, "focus.tree")), 0, c(col::ACCENT))];
+        let mut items: Vec<(Sidebar, &str, String, usize, Color32)> = vec![
+            (Sidebar::Files, icon::FILES, format!("Explorer{}", k(self, "focus.tree")), 0, c(col::ACCENT)),
+            (Sidebar::Search, icon::SEARCH, format!("Search{}", k(self, "search.files")), 0, c(col::ACCENT)),
+        ];
         if self.git.repo.is_some() {
             items.push((Sidebar::Changes, icon::SOURCE_CONTROL, format!("Source control{}", k(self, "git.changes")), self.git.changed_count(), c(col::ACCENT)));
         }
@@ -169,7 +172,7 @@ impl CopaneApp {
             if active {
                 // Clicking the open view hides the sidebar, as in VS Code.
                 self.tree_visible = false;
-                if matches!(self.focus, Focus::Tree | Focus::Scm) {
+                if matches!(self.focus, Focus::Tree | Focus::Scm | Focus::Search) {
                     self.focus = Focus::Editor;
                 }
             } else {
@@ -178,6 +181,10 @@ impl CopaneApp {
                 self.git.sidebar = view;
                 match view {
                     Sidebar::Files => self.focus = Focus::Tree,
+                    Sidebar::Search => {
+                        self.search.field = Some(super::search::Field::Query);
+                        self.focus = Focus::Search;
+                    }
                     Sidebar::Changes => {
                         self.focus = Focus::Scm;
                         self.git.refresh();
@@ -236,6 +243,15 @@ impl CopaneApp {
                     _ => {}
                 }
                 self.tree_rows(ui);
+            }
+            Sidebar::Search => {
+                let acts = [(icon::REFRESH, "Search again"), (icon::COLLAPSE_ALL, "Collapse All")];
+                match self.view_header(ui, "Search", self.focus == Focus::Search, &acts) {
+                    Some(0) => self.search_refresh(),
+                    Some(1) => self.search_collapse_all(),
+                    _ => {}
+                }
+                self.search_panel(ui);
             }
             Sidebar::Changes => {
                 let acts = [(icon::PULL, "Pull"), (icon::PUSH, "Push"), (icon::HISTORY, "Commit history"), (icon::REFRESH, "Refresh")];

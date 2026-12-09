@@ -135,13 +135,13 @@ undo of a single change from the turns dialog (the peek does that per file).
   Save all / Discard / Cancel; restart brings back the folder and tabs; pane widths in
   `layout.json`; unsaved work backed up after an internal error and restored next start;
   keyboard shortcuts dialog; resource use in the status bar (click for the breakdown);
-  `duet-core::project_search` (search / replace engine, UI to come); `duet-core::state`;
+  project search & replace as the sidebar's SEARCH tab (Ctrl+Alt+F / Ctrl+Shift+F); `duet-core::state`;
   packaging scripts and CI / release workflows (`docs/PACKAGING.md`).
 - Project tabs (user request, 2026-12-09): several folders in one window, each a full
   workspace that keeps running in the background (agent alerts, turn ends, file changes, git);
   restart brings every tab back; closing the window asks each project with unsaved work.
-- To do: search panel UI, Markdown preview, image tabs, auto-update; AI tabs in the restart
-  state; a perf test (`perf_*`) for CI.
+- Done since: Markdown preview, image tabs, auto-update, perf tests in CI, SEARCH tab.
+- To do: AI tabs in the restart state.
 
 ### Phase 9: behaviour parity with copane
 Every function and behaviour must match copane (user requirement, 2026-12-09); the redesign
