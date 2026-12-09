@@ -49,7 +49,8 @@ Duet is a desktop port of **copane**, a terminal editor, and keeps its behaviour
 
 ## Install
 
-Duet runs on **macOS** and **Linux**. Windows builds compile but are not tested yet.
+Duet runs on **macOS** and **Linux**. Ready-made downloads are for Apple silicon Macs and x64
+Linux; on other machines (Intel Macs, ARM Linux), build from source.
 
 You also want an AI coding CLI on your `PATH`, such as
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`). Without one, the AI
@@ -64,9 +65,8 @@ Prebuilt builds will be attached to each [GitHub release](https://github.com/kim
 
 | Platform | File |
 | --- | --- |
-| macOS (Apple silicon and Intel) | `duet-darwin-universal-app.zip`: unzip and move **Duet.app** to Applications |
+| macOS, Apple silicon | `duet-darwin-arm64-app.zip`: unzip and move **Duet.app** to Applications |
 | Linux x64 | `duet-linux-x64.tar.gz`: unpack and put `duet` on your `PATH` |
-| Windows x64 | `duet-windows-x64.zip` (untested) |
 
 The macOS app is not notarized yet. The first time, **right-click Duet.app → Open → Open**, or
 run `xattr -dr com.apple.quarantine /Applications/Duet.app`.

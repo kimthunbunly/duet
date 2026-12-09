@@ -107,10 +107,10 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 /// there is no build for it. `app_bundle`: running from `Duet.app` on macOS.
 pub fn asset_name(os: &str, arch: &str, app_bundle: bool) -> Option<&'static str> {
     match (os, arch) {
-        ("macos", "aarch64" | "x86_64") if app_bundle => Some("duet-darwin-universal-app.zip"),
-        ("macos", "aarch64" | "x86_64") => Some("duet-darwin-universal.tar.gz"),
+        // Releases are built for Apple silicon Macs and x64 Linux only.
+        ("macos", "aarch64") if app_bundle => Some("duet-darwin-arm64-app.zip"),
+        ("macos", "aarch64") => Some("duet-darwin-arm64.tar.gz"),
         ("linux", "x86_64") => Some("duet-linux-x64.tar.gz"),
-        ("windows", "x86_64") => Some("duet-windows-x64.zip"),
         _ => None,
     }
 }
@@ -596,11 +596,12 @@ mod tests {
 
     #[test]
     fn asset_per_platform() {
-        assert_eq!(asset_name("macos", "aarch64", true), Some("duet-darwin-universal-app.zip"));
-        assert_eq!(asset_name("macos", "x86_64", false), Some("duet-darwin-universal.tar.gz"));
+        assert_eq!(asset_name("macos", "aarch64", true), Some("duet-darwin-arm64-app.zip"));
+        assert_eq!(asset_name("macos", "aarch64", false), Some("duet-darwin-arm64.tar.gz"));
+        assert_eq!(asset_name("macos", "x86_64", false), None);
         assert_eq!(asset_name("linux", "x86_64", false), Some("duet-linux-x64.tar.gz"));
         assert_eq!(asset_name("linux", "aarch64", false), None);
-        assert_eq!(asset_name("windows", "x86_64", false), Some("duet-windows-x64.zip"));
+        assert_eq!(asset_name("windows", "x86_64", false), None);
         assert_eq!(asset_name("freebsd", "x86_64", false), None);
     }
 

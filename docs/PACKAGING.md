@@ -14,7 +14,7 @@ scripts/install.sh
   `~/.local/share/applications/duet.desktop`.
 - `PREFIX=` changes `~/.local`. Running it again updates in place; a running Duet keeps its old
   files until it quits.
-- **Windows**: `cargo build --release -p duet-app`, then run `target\release\duet.exe`.
+- **Windows** is not supported or tested.
 
 Linux build needs: `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev
 libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev` (Debian/Ubuntu names), plus a C compiler for
@@ -25,7 +25,7 @@ tree-sitter.
 ```sh
 scripts/bundle-macos.sh             # cargo build --release, then target/release/Duet.app
 scripts/bundle-macos.sh --no-build  # bundle the binary that is already built
-DUET_BIN=path/to/duet OUT_DIR=dir scripts/bundle-macos.sh   # bundle another binary (CI: universal)
+DUET_BIN=path/to/duet OUT_DIR=dir scripts/bundle-macos.sh   # bundle another binary
 ```
 
 ```
@@ -65,8 +65,8 @@ you and the AI). The app also uses it as its window icon. Re-run the script afte
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests, on macOS (arm64),
-Ubuntu and Windows: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests, on macOS (arm64)
+and Ubuntu: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
 --workspace`, `cargo build --release -p duet-app`, and the ignored perf tests
 (`cargo test --release --workspace -- --ignored perf --nocapture`). `cargo fmt` is not checked.
 
@@ -80,10 +80,9 @@ release (with `GITHUB_TOKEN` only) with these assets:
 
 | Asset | Contents |
 | --- | --- |
-| `duet-darwin-universal-app.zip` | `Duet.app` (arm64 + x86_64) |
-| `duet-darwin-universal.tar.gz` | `duet/duet`, the bare universal binary |
+| `duet-darwin-arm64-app.zip` | `Duet.app` for Apple silicon |
+| `duet-darwin-arm64.tar.gz` | `duet/duet`, the bare binary |
 | `duet-linux-x64.tar.gz` | `duet/duet`, `duet/duet.desktop`, `duet/duet.png` (built on Ubuntu 22.04 for older glibc) |
-| `duet-windows-x64.zip` | `duet/duet.exe` |
 | `SHA256SUMS` | checksums of the above |
 
 Downloaded macOS builds are not notarized, so Gatekeeper blocks the first launch. Either
