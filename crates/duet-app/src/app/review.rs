@@ -3,7 +3,7 @@
 //! get review bases, the editor marks unreviewed changes, Alt+N steps through them with a peek of
 //! what they replaced, and each change, file or turn can be accepted or undone.
 
-use super::{CopaneApp, Focus, Modal, NoticeKind};
+use super::{ConfirmAction, CopaneApp, Focus, Modal, NoticeKind};
 use crate::editor_view::{Decorations, Peek};
 use crate::style::c;
 use duet_core::buffers::BufferId;
@@ -82,23 +82,98 @@ fn text_now(app: &CopaneApp, path: &Path) -> Option<String> {
 impl CopaneApp {
     // ---- saving (our own writes are not the AI's) ----
 
-    pub(super) fn save_buffer(&mut self, id: BufferId) -> Result<(), FileError> {
+    /// Write a buffer. Without `force` it refuses when the file changed on disk or lost control
+    /// characters (see `BufferStore::save`); `save_asking` turns those into questions.
+    pub(super) fn save_buffer(&mut self, id: BufferId, force: bool) -> Result<(), FileError> {
         if let Some(b) = self.buffers.by_id(id) {
             let text = b.text.text();
             self.rv.turns.expect_own_write(&b.path.clone(), Some(&text));
         }
-        self.buffers.save(id)
+        let r = self.buffers.save(id, force);
+        if r.is_err()
+            && let Some(b) = self.buffers.by_id(id)
+        {
+            // Nothing was written: don't let the mark hide the next real change.
+            self.rv.turns.file_changed(&b.path.clone(), None);
+        }
+        r
     }
 
-    pub(super) fn save_all_buffers(&mut self) -> Vec<(String, FileError)> {
-        let ids: Vec<BufferId> = self.buffers.list().iter().filter(|b| b.dirty()).map(|b| b.id).collect();
-        let mut errs = vec![];
-        for id in ids {
-            if let Err(e) = self.save_buffer(id) {
-                errs.push((self.buffers.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default(), e));
+    /// Save, asking first when the file changed on disk (Overwrite / Compare / Cancel) or would
+    /// lose control characters. True when it was written.
+    pub(super) fn save_asking(&mut self, id: BufferId) -> bool {
+        let rel = self.buffers.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default();
+        match self.save_buffer(id, false) {
+            Ok(()) => {
+                self.notify(format!("Saved {rel}"), NoticeKind::Info);
+                true
+            }
+            Err(FileError::DiskChanged(_)) => {
+                self.modal = Some(Modal::Confirm {
+                    title: format!("{rel} changed on disk"),
+                    body: "The file changed since you opened it (the AI, or another program). Saving now would replace that change with your version.".into(),
+                    options: vec![
+                        ("Overwrite it with my version".into(), ConfirmAction::ForceSave(id)),
+                        ("Compare first".into(), ConfirmAction::CompareDisk(id)),
+                        ("Cancel".into(), ConfirmAction::Cancel),
+                    ],
+                });
+                false
+            }
+            Err(FileError::ControlChars(_)) => {
+                self.modal = Some(Modal::Confirm {
+                    title: format!("Save {rel}?"),
+                    body: "This file has control characters (form feeds, escape codes…) the editor can't hold. Saving writes it without them.".into(),
+                    options: vec![("Save without them".into(), ConfirmAction::ForceSave(id)), ("Cancel (keep the file as it is)".into(), ConfirmAction::Cancel)],
+                });
+                false
+            }
+            Err(e) => {
+                self.notify(format!("Save failed: {e}"), NoticeKind::Error);
+                false
             }
         }
-        errs
+    }
+
+    /// Save every dirty buffer. False (and a notice) when any failed or needs a decision first.
+    pub(super) fn save_all_buffers(&mut self) -> bool {
+        let ids: Vec<BufferId> = self.buffers.list().iter().filter(|b| b.dirty()).map(|b| b.id).collect();
+        let mut waiting = vec![];
+        for id in ids {
+            let rel = self.buffers.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default();
+            match self.save_buffer(id, false) {
+                Ok(()) => {}
+                Err(FileError::DiskChanged(_) | FileError::ControlChars(_)) => waiting.push(rel),
+                Err(e) => {
+                    self.notify(format!("Save failed for {rel}: {e}"), NoticeKind::Error);
+                    return false;
+                }
+            }
+        }
+        if !waiting.is_empty() {
+            let key = self.keymap.shortcut_for("file.save").unwrap_or_default();
+            self.notify(format!("Not saved, needs a decision first ({key} in each): {}", waiting.join(", ")), NoticeKind::Warn);
+            return false;
+        }
+        true
+    }
+
+    /// The AI reads files from disk, so unsaved edits are invisible to it: save the dirty
+    /// buffers (except ones in a conflict, which need a decision first).
+    pub(super) fn save_before_ai(&mut self) {
+        if !self.config.editor.save_before_ai {
+            return;
+        }
+        let dirty: Vec<(BufferId, String)> = self.buffers.list().iter().filter(|b| b.dirty() && !b.conflict).map(|b| (b.id, b.rel_path.clone())).collect();
+        let saved: Vec<&String> = dirty.iter().filter(|(id, _)| self.save_buffer(*id, false).is_ok()).map(|(_, r)| r).collect();
+        match saved.len() {
+            0 => {}
+            1 => {
+                let msg = format!("Saved {} so the AI sees your changes", saved[0]);
+                self.notify(msg, NoticeKind::Info);
+            }
+            n => self.notify(format!("Saved {n} files so the AI sees your changes"), NoticeKind::Info),
+        }
     }
 
     // ---- the watcher flow ----

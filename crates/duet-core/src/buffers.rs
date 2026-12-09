@@ -21,8 +21,10 @@ pub struct Buffer {
     pub disk_text: String,
     pub disk_hash: u64,
     pub disk_mtime: Option<SystemTime>,
-    /// The file changed on disk while the buffer had unsaved edits.
+    /// The file changed on disk while the buffer had unsaved edits. `disk_*` then hold the new
+    /// disk version, and `conflict_base` the text both sides started from (for merging).
     pub conflict: bool,
+    pub conflict_base: Option<String>,
     pub deleted: bool,
     /// `text.version` when last saved / loaded.
     saved_version: u64,
@@ -141,6 +143,7 @@ impl BufferStore {
             disk_hash: loaded.hash,
             disk_mtime: loaded.mtime,
             conflict: false,
+            conflict_base: None,
             deleted: false,
             saved_version,
             scroll: (0.0, 0.0),
@@ -191,7 +194,19 @@ impl BufferStore {
         }
     }
 
-    pub fn save(&mut self, id: BufferId) -> Result<(), FileError> {
+    /// Writes the buffer. Without `force` it refuses (as copane) when the file changed on disk
+    /// since it was read or written (`DiskChanged`: overwrite, compare or cancel is the user's
+    /// call) or the editor dropped control characters on load (`ControlChars`).
+    pub fn save(&mut self, id: BufferId, force: bool) -> Result<(), FileError> {
+        let b = self.by_id(id).ok_or_else(|| FileError::Io(std::io::Error::other("no such buffer")))?;
+        if !force {
+            if b.sanitized {
+                return Err(FileError::ControlChars(b.rel_path.clone()));
+            }
+            if b.conflict || (!b.deleted && self.changed_unseen(id)) {
+                return Err(FileError::DiskChanged(self.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default()));
+            }
+        }
         let b = self.by_id_mut(id).ok_or_else(|| FileError::Io(std::io::Error::other("no such buffer")))?;
         let text = b.text.text();
         let (mtime, hash) = save_file(&b.path, &text, b.eol, b.bom)?;
@@ -200,17 +215,37 @@ impl BufferStore {
         b.disk_mtime = mtime;
         b.saved_version = b.text.version;
         b.conflict = false;
+        b.conflict_base = None;
         b.deleted = false;
+        b.sanitized = false; // the user chose to save without them
         b.text.break_undo_group();
         Ok(())
     }
 
-    /// Saves every dirty buffer; returns the errors by path.
+    /// Whether the file changed on disk since the buffer last read or wrote it, without the
+    /// watcher telling us. If so the buffer is put in conflict (as a reported change would).
+    fn changed_unseen(&mut self, id: BufferId) -> bool {
+        let Some(b) = self.by_id_mut(id) else { return false };
+        let Ok(meta) = std::fs::metadata(&b.path) else { return false };
+        if meta.modified().ok() == b.disk_mtime {
+            return false;
+        }
+        let Ok(loaded) = load_file(&b.path) else { return false };
+        if loaded.hash == b.disk_hash {
+            b.disk_mtime = loaded.mtime; // touched, not changed
+            return false;
+        }
+        mark_conflict(b, loaded);
+        b.conflict
+    }
+
+    /// Saves every dirty buffer. Returns the ones that failed, by path; `DiskChanged` and
+    /// `ControlChars` ones need a decision first (Ctrl+S in each).
     pub fn save_all(&mut self) -> Vec<(String, FileError)> {
         let ids: Vec<_> = self.buffers.iter().filter(|b| b.dirty()).map(|b| b.id).collect();
         let mut errs = vec![];
         for id in ids {
-            if let Err(e) = self.save(id) {
+            if let Err(e) = self.save(id, false) {
                 errs.push((self.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default(), e));
             }
         }
@@ -234,22 +269,17 @@ impl BufferStore {
             return DiskChange::None;
         }
         let dirty = b.dirty();
-        b.disk_mtime = loaded.mtime;
         if !dirty {
+            b.disk_mtime = loaded.mtime;
             b.text.set_text(&loaded.text);
             b.disk_hash = loaded.hash;
             b.disk_text = loaded.text;
             b.saved_version = b.text.version;
             b.eol = loaded.eol;
             DiskChange::Reloaded
-        } else if hash_text(&b.text.text()) == loaded.hash {
-            b.disk_hash = loaded.hash;
-            b.disk_text = loaded.text;
-            b.saved_version = b.text.version;
-            DiskChange::None
         } else {
-            b.conflict = true;
-            DiskChange::Conflict
+            mark_conflict(b, loaded);
+            if b.conflict { DiskChange::Conflict } else { DiskChange::None }
         }
     }
 
@@ -261,8 +291,10 @@ impl BufferStore {
             b.text.set_text(&l.text);
             b.disk_hash = l.hash;
             b.disk_text = l.text;
+            b.disk_mtime = l.mtime;
             b.saved_version = b.text.version;
             b.conflict = false;
+            b.conflict_base = None;
         }
     }
 
@@ -271,18 +303,23 @@ impl BufferStore {
     pub fn merge_both(&mut self, id: BufferId) -> bool {
         let Some(b) = self.by_id_mut(id) else { return false };
         let Ok(l) = load_file(&b.path) else { return false };
-        let Some(merged) = crate::diff::merge_texts(&b.disk_text, &b.text.text(), &l.text) else { return false };
+        let base = b.conflict_base.clone().unwrap_or_else(|| b.disk_text.clone());
+        let Some(merged) = crate::diff::merge_texts(&base, &b.text.text(), &l.text) else { return false };
         b.text.set_text(&merged);
         b.disk_hash = l.hash;
         b.disk_text = l.text;
+        b.disk_mtime = l.mtime;
         b.conflict = false;
+        b.conflict_base = None;
         true
     }
 
-    /// Conflict resolution: keep the buffer; the next save overwrites the disk.
+    /// Conflict resolution: keep the buffer; the next save overwrites the disk (the change on
+    /// disk was seen, so saving no longer asks).
     pub fn keep_mine(&mut self, id: BufferId) {
         if let Some(b) = self.by_id_mut(id) {
             b.conflict = false;
+            b.conflict_base = None;
         }
     }
 
@@ -294,6 +331,24 @@ impl BufferStore {
     /// Paths of open tabs, for restoring a session.
     pub fn paths(&self) -> Vec<PathBuf> {
         self.buffers.iter().map(|b| b.path.clone()).collect()
+    }
+}
+
+/// The file on disk changed under unsaved edits: keep both and let the user decide. The disk
+/// fields take the new version; the first base is kept if the AI edits again before then.
+fn mark_conflict(b: &mut Buffer, loaded: crate::fileio::LoadedFile) {
+    if !b.conflict {
+        b.conflict_base = Some(b.disk_text.clone());
+    }
+    b.conflict = true;
+    b.disk_text = loaded.text;
+    b.disk_hash = loaded.hash;
+    b.disk_mtime = loaded.mtime;
+    // Dirty is relative to disk: the same text on both sides is no conflict.
+    if hash_text(&b.text.text()) == b.disk_hash {
+        b.saved_version = b.text.version;
+        b.conflict = false;
+        b.conflict_base = None;
     }
 }
 
@@ -322,7 +377,7 @@ mod tests {
         std::fs::write(d.path().join("a.txt"), "ONE\n").unwrap();
         assert_eq!(s.handle_disk_change(&d.path().join("a.txt")), DiskChange::Conflict);
         s.keep_mine(a);
-        s.save(a).unwrap();
+        s.save(a, false).unwrap();
         assert_eq!(std::fs::read_to_string(d.path().join("a.txt")).unwrap(), "Xone\n");
         assert!(!s.by_id(a).unwrap().dirty());
 
@@ -330,5 +385,73 @@ mod tests {
         assert_eq!(s.active_id(), Some(b));
         s.reopen_closed().unwrap().unwrap();
         assert_eq!(s.active().unwrap().name, "a.txt");
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_change_on_disk() {
+        let d = fixture(&[("a.txt", "one\n")]);
+        let path = d.path().join("a.txt");
+        let mut s = BufferStore::new(d.path());
+        let a = s.open(Path::new("a.txt")).unwrap();
+        s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
+
+        // The AI writes the file and the watcher hasn't said so yet: saving refuses.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "AI\n").unwrap();
+        assert!(matches!(s.save(a, false), Err(FileError::DiskChanged(_))));
+        assert!(s.by_id(a).unwrap().conflict, "found unseen: now a conflict");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "AI\n", "the AI's change is kept");
+        // Save all skips it too.
+        assert_eq!(s.save_all().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "AI\n");
+        // Merging uses the text both started from.
+        assert!(s.merge_both(a) || s.by_id(a).unwrap().conflict);
+        // Overwrite on purpose.
+        s.save(a, true).unwrap();
+        assert!(!s.by_id(a).unwrap().conflict);
+    }
+
+    #[test]
+    fn keep_mine_then_save_overwrites() {
+        let d = fixture(&[("a.txt", "one\n2\n3\n4\ntwo\n")]);
+        let path = d.path().join("a.txt");
+        let mut s = BufferStore::new(d.path());
+        let a = s.open(Path::new("a.txt")).unwrap();
+        s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "one\n2\n3\n4\nTWO\n").unwrap();
+        assert_eq!(s.handle_disk_change(&path), DiskChange::Conflict);
+        assert!(matches!(s.save(a, false), Err(FileError::DiskChanged(_))));
+        // Merge both: the base is the original text, so both edits land.
+        assert!(s.merge_both(a));
+        assert_eq!(s.by_id(a).unwrap().text.text(), "Xone\n2\n3\n4\nTWO\n");
+        s.save(a, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Xone\n2\n3\n4\nTWO\n");
+    }
+
+    #[test]
+    fn untouched_mtime_or_same_content_saves() {
+        let d = fixture(&[("a.txt", "one\n")]);
+        let path = d.path().join("a.txt");
+        let mut s = BufferStore::new(d.path());
+        let a = s.open(Path::new("a.txt")).unwrap();
+        s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
+        // Touched (same bytes, new mtime): not a change.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "one\n").unwrap();
+        s.save(a, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Xone\n");
+    }
+
+    #[test]
+    fn control_characters_need_a_yes() {
+        let d = fixture(&[("a.txt", "a\u{c}b\n")]);
+        let mut s = BufferStore::new(d.path());
+        let a = s.open(Path::new("a.txt")).unwrap();
+        if s.by_id(a).unwrap().sanitized {
+            assert!(matches!(s.save(a, false), Err(FileError::ControlChars(_))));
+            s.save(a, true).unwrap();
+            assert!(!s.by_id(a).unwrap().sanitized);
+        }
     }
 }

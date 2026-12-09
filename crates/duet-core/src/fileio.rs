@@ -29,6 +29,8 @@ pub enum FileError {
     NotUtf8(String),
     #[error("{0} changed on disk since it was opened")]
     DiskChanged(String),
+    #[error("{0} has control characters the editor can't keep; saving removes them")]
+    ControlChars(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

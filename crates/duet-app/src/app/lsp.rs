@@ -405,9 +405,7 @@ impl CopaneApp {
     }
 
     fn save_after_format(&mut self, buf: BufferId) {
-        if let Err(e) = self.save_buffer(buf) {
-            self.notify(e.to_string(), NoticeKind::Error);
-        }
+        self.save_asking(buf);
     }
 
     /// Edits for several files: open ones change in place, others open first. Returns how many

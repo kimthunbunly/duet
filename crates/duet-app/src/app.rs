@@ -70,6 +70,9 @@ enum ConfirmAction {
     SaveClose(BufferId),
     DiscardClose(BufferId),
     SaveAllLeave(Leave),
+    /// Save even though the file changed on disk / loses control characters.
+    ForceSave(BufferId),
+    CompareDisk(BufferId),
     Leave(Leave),
     Cancel,
     Publish(String),
@@ -273,9 +276,7 @@ impl CopaneApp {
             "view.toggleResources" => self.toggle_resources(ctx),
             "file.save" => self.save_active(),
             "file.saveAll" => {
-                for (p, e) in self.save_all_buffers() {
-                    self.notify(format!("{p}: {e}"), NoticeKind::Error);
-                }
+                self.save_all_buffers();
             }
             "file.picker" => self.modal = Some(Modal::Picker { query: String::new(), selected: 0, results: vec![], for_query: None }),
             "app.palette" => self.modal = Some(Modal::Palette { query: String::new(), selected: 0 }),
@@ -303,8 +304,8 @@ impl CopaneApp {
             }
             "focus.ai" => {
                 self.ai_visible = true;
-                if self.config.editor.save_before_ai {
-                    self.save_all_buffers();
+                if self.focus != Focus::Ai {
+                    self.save_before_ai();
                 }
                 self.focus = Focus::Ai;
             }
@@ -336,12 +337,21 @@ impl CopaneApp {
             }
             "buffer.reloadFromDisk" => {
                 if let Some(id) = self.buffers.active_id() {
-                    self.buffers.reload_from_disk(id);
+                    let gone = self.buffers.active().is_some_and(|b| !b.path.exists());
+                    if gone {
+                        let key = self.keymap.shortcut_for("file.save").unwrap_or_default();
+                        self.notify(format!("The file is no longer on disk; your version is kept ({key} saves it)"), NoticeKind::Warn);
+                    } else {
+                        self.buffers.reload_from_disk(id);
+                        let undo = self.keymap.shortcut_for("edit.undo").unwrap_or_default();
+                        self.notify(format!("Using the version on disk ({undo} brings yours back)"), NoticeKind::Info);
+                    }
                 }
             }
             "buffer.keepLocal" => {
                 if let Some(id) = self.buffers.active_id() {
                     self.buffers.keep_mine(id);
+                    self.notify("Keeping your version; saving will overwrite the file", NoticeKind::Info);
                 }
             }
             s if s.starts_with("buffer.goto") => {
@@ -482,9 +492,7 @@ impl CopaneApp {
             (start, start + body.matches('\n').count(), text)
         });
         let ctx = duet_core::ai::format_context(&b.rel_path, range.as_ref().map(|(a, z, t)| (*a, *z, t.as_str())));
-        if self.config.editor.save_before_ai {
-            self.save_all_buffers();
-        }
+        self.save_before_ai();
         self.ai_visible = true;
         let mut typed = ctx.reference;
         let mut pasted = ctx.snippet;
@@ -510,12 +518,8 @@ impl CopaneApp {
         if self.config.editor.format_on_save && self.request_format(true, true) {
             return;
         }
-        match self.save_buffer(id) {
-            Ok(()) => {
-                // Our own write: the watcher's event finds the same hash and does nothing.
-            }
-            Err(e) => self.notify(e.to_string(), NoticeKind::Error),
-        }
+        // Our own write: the watcher's event finds the same hash and does nothing.
+        self.save_asking(id);
     }
 
     fn close_buffer(&mut self, id: BufferId) {
@@ -538,16 +542,25 @@ impl CopaneApp {
     fn confirm(&mut self, action: ConfirmAction, ctx: &egui::Context) {
         self.modal = None;
         match action {
-            ConfirmAction::SaveClose(id) => match self.save_buffer(id) {
-                Ok(()) => self.buffers.close(id),
-                Err(e) => self.notify(e.to_string(), NoticeKind::Error),
-            },
+            ConfirmAction::SaveClose(id) => {
+                if self.save_asking(id) {
+                    self.buffers.close(id);
+                }
+            }
+            ConfirmAction::ForceSave(id) => {
+                let rel = self.buffers.by_id(id).map(|b| b.rel_path.clone()).unwrap_or_default();
+                match self.save_buffer(id, true) {
+                    Ok(()) => self.notify(format!("Saved {rel}"), NoticeKind::Info),
+                    Err(e) => self.notify(format!("Save failed: {e}"), NoticeKind::Error),
+                }
+            }
+            ConfirmAction::CompareDisk(id) => {
+                self.buffers.activate(id);
+                self.compare_disk();
+            }
             ConfirmAction::DiscardClose(id) => self.buffers.close(id),
             ConfirmAction::SaveAllLeave(how) => {
-                let errs = self.save_all_buffers();
-                if let Some((p, e)) = errs.into_iter().next() {
-                    self.notify(format!("{p}: {e}"), NoticeKind::Error);
-                } else {
+                if self.save_all_buffers() {
                     self.leave_now(how, ctx);
                 }
             }
@@ -714,8 +727,8 @@ impl CopaneApp {
                     reloaded.push(p.file_name().unwrap_or_default().to_string_lossy().into_owned())
                 }
                 DiskChange::Conflict => {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.notify(format!("{name} changed on disk while you were editing it: Ctrl+R takes the disk version, saving keeps yours"), NoticeKind::Warn);
+                    let rel = self.buffers.by_path(p).map(|b| b.rel_path.clone()).unwrap_or_default();
+                    self.notify(format!("{rel} changed on disk; you have unsaved edits"), NoticeKind::Warn);
                 }
                 DiskChange::Deleted => {
                     let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -817,7 +830,7 @@ impl CopaneApp {
         {
             Frame::new().fill(c(col::WARN_BAR_BG)).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("The file changed on disk while you had unsaved edits.").color(c(col::WARN)));
+                    ui.label(RichText::new("⚠ Changed on disk").color(c(col::WARN)));
                     if ui.button("Use disk").clicked() {
                         self.run("buffer.reloadFromDisk", ui.ctx());
                     }
@@ -831,6 +844,15 @@ impl CopaneApp {
                         self.compare_disk();
                     }
                 });
+            });
+        }
+        if let Some(b) = self.buffers.active()
+            && b.deleted
+            && !b.conflict
+        {
+            let key = self.keymap.shortcut_for("file.save").unwrap_or_default();
+            Frame::new().fill(c(col::WARN_BAR_BG)).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                ui.label(RichText::new(format!("⚠ Not on disk. {key} creates it.")).color(c(col::WARN)));
             });
         }
         self.find_bar(ui);
@@ -867,10 +889,11 @@ impl CopaneApp {
         let turns = &mut self.rv.turns;
         let out = self.ai.show(ui, focused, events, &mut |prompt| turns.begin(&prompt));
         if out.clicked {
-            self.focus = Focus::Ai;
-            if self.config.editor.save_before_ai {
-                self.save_all_buffers();
+            // Entering the AI pane saves your edits so the AI sees them.
+            if self.focus != Focus::Ai {
+                self.save_before_ai();
             }
+            self.focus = Focus::Ai;
         }
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);

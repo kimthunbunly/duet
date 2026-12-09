@@ -158,19 +158,28 @@ impl CopaneApp {
     pub(super) fn help_ui(&mut self, ui: &mut egui::Ui) {
         let mac = self.keymap.mac;
         let title = |id: &str| -> String { duet_core::commands::COMMANDS.iter().find(|(c, _)| *c == id).map(|(_, t)| t.to_string()).unwrap_or_else(|| id.to_string()) };
+        // One row per command, its keys joined: "⌥1…9 / ⌘1…9".
         let keys = |layer: Layer, skip_global: bool| -> Vec<(String, String)> {
-            let mut rows = vec![];
+            let mut rows: Vec<(String, Vec<String>, String)> = vec![];
             for (k, id) in &self.keymap.layers[&layer] {
                 if skip_global && self.keymap.layers[&Layer::Global].contains_key(k) {
                     continue;
                 }
-                match id.strip_prefix("buffer.goto").and_then(|n| n.parse::<u8>().ok()) {
-                    Some(2..=9) => {}
-                    Some(1) => rows.push((format!("{}…9", pretty_keys(k, mac)), "Go to tab 1–9 (9: the last)".into())),
-                    _ => rows.push((pretty_keys(k, mac), title(id))),
+                let (key, text, group) = match id.strip_prefix("buffer.goto").and_then(|n| n.parse::<u8>().ok()) {
+                    Some(2..=9) => continue,
+                    Some(1) => (format!("{}…9", pretty_keys(k, mac)), "Go to tab 1–9 (9: the last)".to_string(), "buffer.goto"),
+                    _ => (pretty_keys(k, mac), title(id), id.as_str()),
+                };
+                match rows.iter_mut().find(|r| r.0 == group) {
+                    Some(r) => {
+                        if !r.1.contains(&key) {
+                            r.1.push(key);
+                        }
+                    }
+                    None => rows.push((group.to_string(), vec![key], text)),
                 }
             }
-            rows
+            rows.into_iter().map(|(_, k, t)| (k.join(" / "), t)).collect()
         };
         let owned = |rows: &[(&str, &str)]| rows.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect::<Vec<_>>();
         let click = if mac { "⌘+click" } else { "Ctrl+click" };
@@ -191,7 +200,8 @@ impl CopaneApp {
             ui.label(RichText::new(title).color(c(col::WARN)).size(13.0));
             for (k, t) in rows {
                 ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 18.0], egui::Label::new(RichText::new(k).color(c(col::ACCENT)).font(FontId::monospace(12.5))).truncate());
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(170.0, 18.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(r).text(r.left_center(), egui::Align2::LEFT_CENTER, k, FontId::monospace(12.5), c(col::ACCENT));
                     ui.label(RichText::new(t).size(12.5));
                 });
             }

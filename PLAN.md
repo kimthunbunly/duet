@@ -146,8 +146,9 @@ undo of a single change from the turns dialog (the peek does that per file).
 ### Phase 9: behaviour parity with copane
 Every function and behaviour must match copane (user requirement, 2026-12-09); the redesign
 changes looks only. An audit (2026-12-09) found these gaps, in priority order:
-1. Saving: refuse to overwrite a file changed on disk (Overwrite / Compare / Cancel), control
-   character prompt, save-all and save-before-AI skip conflicted buffers.
+1. ✅ Saving: refuse to overwrite a file changed on disk (Overwrite / Compare / Cancel), control
+   character prompt, save-all and save-before-AI skip conflicted buffers, "Saved" notices,
+   the conflict keeps the new disk text and the merge base (as copane's markConflict).
 2. File tree operations: new file / folder (`a`, `A`, `/` makes folders), rename (`r`, F2),
    delete (Del, confirm), drag-move, Esc, Shift+Alt+R; single click keeps tree focus,
    double-click focuses the editor; opening jumps to the first AI change.
