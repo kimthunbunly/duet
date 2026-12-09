@@ -197,7 +197,8 @@ pub struct TreeConfig {
 
 impl Default for TreeConfig {
     fn default() -> Self {
-        Self { icons: IconStyle::Simple, show_ignored: true }
+        // copane defaults to "simple" (a terminal may lack a Nerd Font); the app bundles one.
+        Self { icons: IconStyle::Nerd, show_ignored: true }
     }
 }
 

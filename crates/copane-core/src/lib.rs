@@ -6,6 +6,7 @@ pub mod config;
 pub mod fileio;
 pub mod files;
 pub mod fuzzy;
+pub mod icons;
 pub mod keymap;
 pub mod text;
 pub mod theme;

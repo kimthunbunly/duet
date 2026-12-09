@@ -6,7 +6,12 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 arboard = "3.7.0"
-copane-core = { version = "0.1.0", path = "../copane-core" }
+copane-core = { path = "../copane-core" }
 eframe = "0.38.0"
 egui = "0.38.0"
+notify = "9.0.0"
 rfd = "0.18.0"
+
+[[bin]]
+name = "copane"
+path = "src/main.rs"

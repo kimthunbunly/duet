@@ -675,6 +675,7 @@ dependencies = [
  "copane-core",
  "eframe",
  "egui",
+ "notify",
  "rfd",
 ]
 
@@ -685,7 +686,6 @@ dependencies = [
  "dirs",
  "ignore",
  "json5",
- "notify",
  "ropey",
  "serde",
  "serde_json",
