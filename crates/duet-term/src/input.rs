@@ -154,10 +154,20 @@ pub fn sgr_wheel(up: bool, col: usize, row: usize) -> Vec<u8> {
     format!("\x1b[<{};{};{}M", if up { 64 } else { 65 }, col + 1, row + 1).into_bytes()
 }
 
+/// SGR mouse report of a left click (press, then release) at a cell.
+pub fn sgr_click(col: usize, row: usize) -> Vec<u8> {
+    format!("\x1b[<0;{c};{r}M\x1b[<0;{c};{r}m", c = col + 1, r = row + 1).into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const N: TermMode = TermMode::empty();
+
+    #[test]
+    fn click_report() {
+        assert_eq!(sgr_click(0, 4), b"\x1b[<0;1;5M\x1b[<0;1;5m");
+    }
 
     #[test]
     fn keys() {

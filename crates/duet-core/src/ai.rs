@@ -115,6 +115,13 @@ pub fn fix_problems_prompt(n: usize) -> &'static str {
     if n == 1 { "Fix this problem, keeping the changes minimal: " } else { "Fix these problems, keeping the changes minimal: " }
 }
 
+static TRUST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)trust\s+this\s+folder|do\s+you\s+trust").unwrap());
+
+/// A CLI's opening question that waits for an answer (claude's "Do you trust this folder?").
+pub fn asks_to_trust(screen: &str) -> bool {
+    TRUST.is_match(screen)
+}
+
 /// The words typed before the changes to review.
 pub const REVIEW_PROMPT: &str = "Review these changes for bugs, risky edits and missing tests. Don't change anything yet: ";
 
@@ -477,6 +484,13 @@ mod tests {
         assert_eq!(pasted, "\n\nboom\n");
         let (typed, _) = format_terminal_error(&ServiceError { text: "x".into(), location: None }, Path::new("/p"), "terminal", None);
         assert_eq!(typed, "My terminal (terminal) shows this error. Find the cause and fix it. ");
+    }
+
+    #[test]
+    fn trust_question() {
+        assert!(asks_to_trust("Do you trust the files in this folder?"));
+        assert!(asks_to_trust("Is this a project you created? ... trust  this folder"));
+        assert!(!asks_to_trust("Welcome back!"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use duet_term::alacritty_terminal::selection::{Selection, SelectionType};
 use duet_term::alacritty_terminal::term::TermMode;
 use duet_term::alacritty_terminal::term::cell::Flags;
 use duet_term::alacritty_terminal::vte::ansi::CursorShape;
-use duet_term::input::{Mods, TermKey, encode, sgr_wheel, wheel_as_arrows};
+use duet_term::input::{Mods, TermKey, encode, sgr_click, sgr_wheel, wheel_as_arrows};
 use duet_term::{SpawnOptions, Terminal, palette};
 use egui::{Align2, Color32, Event, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use std::collections::HashMap;
@@ -58,6 +58,10 @@ pub struct Session {
     pub branch: Option<String>,
     pub worktree: Option<PathBuf>,
     pub changes: Option<usize>,
+    /// When its program started (the trust question is looked for in the first 30 s).
+    started_at: Instant,
+    /// The CLI's opening question ("trust this folder?") was seen.
+    asked: bool,
 }
 
 impl Session {
@@ -92,8 +96,11 @@ pub struct PaneOutput {
     pub run_command: Option<&'static str>,
     /// An agent went quiet (not on a question): the turn is over.
     pub turn_end: bool,
-    /// A worktree agent's tab is to close: the app asks what to do with its worktree.
+    /// A tab is to close (×, middle-click): the app checks it isn't the last agent, and asks
+    /// what to do with a worktree agent's worktree.
     pub close_worktree: Option<u64>,
+    /// A CLI opened with a question (claude's "trust this folder?"): bring the user to it.
+    pub question: Option<String>,
 }
 
 struct Cell {
@@ -286,6 +293,8 @@ impl AiPane {
             branch: None,
             worktree: None,
             changes: None,
+            started_at: Instant::now(),
+            asked: false,
         });
         self.active = self.sessions.len() - 1;
     }
@@ -467,6 +476,7 @@ impl AiPane {
         }
         // Worktree agents that went quiet: their tabs' change counts are recounted.
         let mut quiet = vec![];
+        let mut exited_ok: Vec<u64> = vec![];
         for (i, s) in self.sessions.iter_mut().enumerate() {
             let Some(t) = &s.term else { continue };
             if let Some(text) = t.take_clipboard() {
@@ -519,6 +529,22 @@ impl AiPane {
                     }
                     out.notice = Some((msg, false));
                 }
+                // The opening question waits for an answer the user may not notice.
+                if !s.asked && s.started_at.elapsed() < Duration::from_secs(30) {
+                    if s.last_scan.elapsed() > Duration::from_millis(250) {
+                        s.last_scan = Instant::now();
+                        let screen = (0..t.rows as usize).map(|r| t.screen_row_text(r)).collect::<Vec<_>>().join(" ");
+                        if ai::asks_to_trust(&screen) {
+                            s.asked = true;
+                            out.question = Some(s.name.clone());
+                            self.active = i;
+                        }
+                    }
+                    self.ctx.request_repaint_after(Duration::from_millis(300));
+                }
+            } else if t.exited() == Some(Some(0)) {
+                // `exit` (or Ctrl+D) in a shell closes its tab, as in VS Code.
+                exited_ok.push(s.id);
             } else if s.last_scan.elapsed() > Duration::from_millis(700) {
                 s.last_scan = Instant::now();
                 let err = ai::last_error(&t.text_lines(400), &s.cwd);
@@ -530,6 +556,11 @@ impl AiPane {
         }
         for i in quiet {
             self.recount(i);
+        }
+        for id in exited_ok {
+            if self.sessions.len() > 1 {
+                self.close_session(id);
+            }
         }
     }
 
@@ -650,6 +681,13 @@ impl AiPane {
                 && let Some(p) = resp.interact_pointer_pos()
             {
                 term.selection = None;
+                // A CLI that asked for the mouse (claude does) gets the click.
+                if !link_click && mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+                    let (pt, _) = point_at(p, 0);
+                    drop(term);
+                    t.write(sgr_click(pt.column.0, pt.line.0.max(0) as usize));
+                    term = t.term().lock();
+                }
                 if link_click {
                     let (pt, _) = point_at(p, offset);
                     drop(term);
@@ -664,6 +702,13 @@ impl AiPane {
                     }
                     term = t.term().lock();
                 }
+            }
+            // Ctrl+C belongs to the CLI, so a mouse selection is copied when the button comes up.
+            if (resp.drag_stopped() || resp.double_clicked())
+                && let Some(text) = term.selection_to_string().filter(|s| !s.is_empty())
+            {
+                out.notice = Some((format!("Copied {} chars", text.chars().count()), false));
+                out.copy = Some(text);
             }
             // Right-click copies the selection, or pastes when nothing is selected.
             if resp.secondary_clicked() {
@@ -919,6 +964,8 @@ impl AiPane {
         let mut x = rect.left() + 8.0;
         let mut activate = None;
         let mut close = None;
+        let mut restart = None;
+        let n_tabs = self.sessions.len();
         for (i, s) in self.sessions.iter().enumerate() {
             let active = i == self.active;
             // Activity: working (green), finished while away (clay), asks you (amber), error, stopped.
@@ -947,14 +994,36 @@ impl AiPane {
             painter.galley(pos2(tab.left() + 22.0, tab.center().y - galley.size().y / 2.0), galley, text_color);
             let close_rect = Rect::from_center_size(pos2(tab.right() - 12.0, tab.center().y), vec2(16.0, 16.0));
             let over_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close_rect.contains(p));
-            if resp.hovered() || active {
+            // The last tab has no ×: restart it instead (Enter, once it exits).
+            let one = n_tabs < 2;
+            let over_close = over_close && !one;
+            if (resp.hovered() || active) && !one {
                 if over_close {
                     painter.rect_filled(close_rect, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
                 }
                 painter.text(close_rect.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, FontId::monospace(12.0), c(if over_close { col::TEXT } else { col::DIM }));
             }
+            // A dev server's tab: ↻ restarts it (a fresh shell running its command again).
+            if active && matches!(s.kind, Kind::Service { .. }) {
+                let r = Rect::from_center_size(pos2(tab.right() + 12.0, tab.center().y), vec2(18.0, 18.0));
+                let rr = ui.interact(r, ui.scope_id().with(("ai-restart", s.id)), Sense::click()).on_hover_text("Restart the dev server");
+                let over_restart = rr.hovered();
+                if over_restart {
+                    painter.rect_filled(r, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
+                }
+                painter.text(r.center(), Align2::CENTER_CENTER, "↻", FontId::proportional(13.0), c(if over_restart { col::TEXT } else { col::DIM }));
+                if rr.clicked() {
+                    restart = Some(i);
+                }
+            }
             if resp.clicked() {
                 if over_close { close = Some(i) } else { activate = Some(i) }
+            }
+            if resp.middle_clicked() && !one {
+                close = Some(i);
+            }
+            if active && matches!(s.kind, Kind::Service { .. }) {
+                x += 22.0;
             }
             x += w + 4.0;
         }
@@ -986,13 +1055,14 @@ impl AiPane {
             self.active = i;
             out.clicked = true;
         }
-        if let Some(i) = close {
-            self.active = i;
-            match self.sessions.get(i) {
-                // A worktree agent: the app asks what happens to its worktree.
-                Some(s) if s.branch.is_some() => out.close_worktree = Some(s.id),
-                _ => self.close_active(),
-            }
+        if let Some(i) = close
+            && let Some(s) = self.sessions.get(i)
+        {
+            // The app closes it: the last agent stays, a worktree agent's worktree is asked about.
+            out.close_worktree = Some(s.id);
+        }
+        if let Some(i) = restart {
+            self.restart_session(i);
         }
         if self.menu_open {
             self.menu(ui, plus, cell, if focused { events } else { &[] });
@@ -1177,6 +1247,27 @@ impl AiPane {
     pub fn stop_session(&mut self, id: u64) {
         if let Some(t) = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.term.as_ref()) {
             t.kill();
+        }
+    }
+
+    /// A fresh program in tab `i` (a dev server's ↻): its shell restarts and runs the command again.
+    pub fn restart_session(&mut self, i: usize) {
+        let cell = self.cell();
+        let Some(s) = self.sessions.get(i) else { return };
+        let size = s.term.as_ref().map_or((100, 30), |t| (t.cols, t.rows));
+        if let Some(t) = &s.term {
+            t.kill();
+        }
+        let (kind, cwd) = (s.kind.clone(), s.cwd.clone());
+        let res = self.spawn(&kind, &cwd, size, &cell);
+        let s = &mut self.sessions[i];
+        match res {
+            Ok(t) => {
+                s.term = Some(t);
+                s.error = None;
+                s.started_at = Instant::now();
+            }
+            Err(e) => s.start_error = Some(e),
         }
     }
 

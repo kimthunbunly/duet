@@ -191,6 +191,8 @@ pub struct CopaneApp {
     picker_recent: usize,
     /// Wheel movement over the tab row not yet turned into a tab switch.
     tab_wheel: f32,
+    /// A CLI asks a question at start: focus goes to it once no dialog is open.
+    pending_question: Option<String>,
 }
 
 impl CopaneApp {
@@ -228,6 +230,7 @@ impl CopaneApp {
             search: search::SearchPanel::default(),
             picker_recent: 0,
             tab_wheel: 0.0,
+            pending_question: None,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -1133,6 +1136,9 @@ impl CopaneApp {
         if let Some(id) = out.close_worktree {
             self.close_worktree_tab(id);
         }
+        if let Some(name) = out.question {
+            self.pending_question = Some(name);
+        }
         if let Some(id) = out.run_command {
             self.run(id, ui.ctx());
         }
@@ -1644,6 +1650,15 @@ impl eframe::App for CopaneApp {
         if self.modal.is_none() && show_editor {
             let caret = self.caret_rect;
             self.lsp_popups(&ctx, caret);
+        }
+        if self.modal.is_none()
+            && self.recent_page.is_none()
+            && let Some(name) = self.pending_question.take()
+            && self.focus != Focus::Ai
+        {
+            self.ai_visible = true;
+            self.focus = Focus::Ai;
+            self.notify(format!("{name} is asking a question in the AI pane"), NoticeKind::Info);
         }
         self.toasts(&ctx);
         self.recent_page_ui(&ctx);
