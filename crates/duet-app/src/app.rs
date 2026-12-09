@@ -112,7 +112,7 @@ enum Modal {
     Confirm { title: String, body: String, options: Vec<(String, ConfirmAction)> },
     /// Review & merge a worktree agent's work.
     Merge(Box<agents::MergeView>),
-    Turns { selected: usize, rows: Vec<review::TurnRow> },
+    Turns(Box<review::TurnsView>),
     Compare { title: String, rows: Vec<(char, String)> },
     History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize, diff: Option<(usize, String)> },
     Branches { query: String, selected: usize, list: Vec<duet_core::git::Branch>, delete: bool },
@@ -160,7 +160,6 @@ pub struct CopaneApp {
     ai: AiPane,
     rv: review::ReviewState,
     /// The turns dialog asked once about files edited since: the next undo goes ahead.
-    confirm_turn_undo: bool,
     ed: editing::EditorState,
     pv: preview::Previews,
     /// Back / forward through jumps.
@@ -213,7 +212,6 @@ impl CopaneApp {
         let mut app = Self {
             ai,
             rv: review::ReviewState::new(&root),
-            confirm_turn_undo: false,
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
             nav: duet_core::nav::NavHistory::new(),
@@ -1392,8 +1390,8 @@ impl CopaneApp {
                             close = true;
                         }
                     }
-                    Modal::Turns { selected, rows } => {
-                        if self.turns_ui(ui, selected, rows, up, down, enter) {
+                    Modal::Turns(v) => {
+                        if self.turns_ui(ui, v, up, down, enter) {
                             close = true;
                         }
                     }

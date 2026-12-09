@@ -67,7 +67,8 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 - Reload from disk, conflict bar (merge both / compare / use disk / keep mine), `merge.ts` three-way merge.
 
 Done: `duet-syntax` crate: Tree-sitter grammars (Rust, Python, JS, TS, TSX, Go, C, C++, JSON, CSS,
-HTML, Bash, TOML, YAML, Markdown) with copane's queries, painted with nvim precedence (Go and Rust
+HTML, Bash, TOML, YAML, Markdown; SCSS, Vue, Svelte, Astro, nginx, Dockerfile, SQL, Zig with their
+grammars' own queries) with copane's queries, painted with nvim precedence (Go and Rust
 queries first-wins), `#lua-match?`, `#set! priority`, injections one level deep (fenced code,
 `<script>`, inline Markdown), on a worker thread. Find / replace bar (smart case, live, n of m,
 scrollbar marks), Ctrl+D / select all occurrences, word occurrence and bracket match highlights,
@@ -91,7 +92,7 @@ capped by `highlightMaxBytes`), regex / whole-word toggles in the find bar.
 ### Phase 5: AI review loop (port of `ai/turns.ts`, `ai/review.ts`, `askAi.ts`, watcher flow) ✅
 - File watcher → reload clean buffers (undoable), flash changed lines, conflict for dirty ones.
 - Unreviewed AI changes: gutter marks, review bar, Alt+N / Alt+P, accept / undo per change / file / all.
-- Turns (Ctrl+Alt+Z): files per prompt with +/− counts, undo a turn / file / change.
+- Turns (Ctrl+Alt+Z): three columns (turns, files, changes), undo a turn (u), file (x) or change (r).
 - Fix problems (Ctrl+K F), review changes (Ctrl+K D), fix terminal error (Ctrl+K E).
 
 Done: `duet-core` diff (hunks via `similar`), git (snapshot, show_at, untracked, review diff),
@@ -174,7 +175,7 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
     branch delete confirm, save before switching, history with diff pane, `y` copies sha.
 14. ✅ Unused config keys: autocomplete, parameterHints, editor.startHidden, copyOnSelect,
     smoothScrolling, git.scanDepth / detectSubmodules (multi-repo).
-15. Smaller: tab close picks the right neighbour, reopen-closed notices, "Saved" / "Copied"
+15. ✅ Smaller: tab close picks the right neighbour, reopen-closed notices, "Saved" / "Copied"
     notices, status bar branch click opens source control, breadcrumbs symbol path, extra
     grammars (SCSS, Vue, Svelte, Astro, nginx, Dockerfile, SQL, Zig), `app.reportProblem`,
     `ai.run` shows only dev servers, Turns dialog with three columns and `r`.

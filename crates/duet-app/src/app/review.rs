@@ -37,15 +37,37 @@ pub struct ReviewState {
     pub reveal: bool,
 }
 
-/// A row of the turns dialog: a turn, or one of its files.
-#[derive(Clone)]
-pub struct TurnRow {
-    pub turn: u64,
-    pub file: Option<PathBuf>,
-    pub label: String,
-    pub added: usize,
-    pub removed: usize,
-    pub known: bool,
+/// The turns dialog (copane's `TurnsModal`): turns, the selected turn's files, and the selected
+/// file's changes since before the turn, side by side.
+pub struct TurnsView {
+    turns: Vec<TurnView>,
+    ti: usize,
+    fi: usize,
+    hi: usize,
+    /// The column with the keyboard: 0 turns, 1 files, 2 changes.
+    focus: u8,
+    /// An undo waiting for y: (question, turn, files or all).
+    confirm: Option<(String, u64, Option<Vec<PathBuf>>)>,
+}
+
+struct TurnView {
+    id: u64,
+    prompt: String,
+    when: String,
+    running: bool,
+    added: usize,
+    removed: usize,
+    files: Vec<FileView>,
+}
+
+struct FileView {
+    path: PathBuf,
+    label: String,
+    known: bool,
+    added: usize,
+    removed: usize,
+    /// Its changes now: before the turn → the file's current content.
+    hunks: Vec<Hunk>,
 }
 
 impl ReviewState {
@@ -511,136 +533,277 @@ impl CopaneApp {
         }
     }
 
-    pub(super) fn turn_rows(&self) -> Vec<TurnRow> {
-        let mut rows = vec![];
+    fn turn_views(&self) -> Vec<TurnView> {
+        let mut now_text: HashMap<PathBuf, Option<String>> = HashMap::new(); // each file read once
+        let mut out = vec![];
         for t in self.rv.turns.turns.iter().rev() {
             let mut files = vec![];
-            let (mut ta, mut tr) = (0, 0);
             for f in &t.files {
-                let now = std::fs::read_to_string(&f.path).ok().map(|s| s.replace("\r\n", "\n"));
-                let (a, r) = match (&f.before, &now) {
-                    (Some(b), Some(n)) => counts(&hunks(b, n)),
-                    (None, Some(n)) => (n.lines().count(), 0),
-                    (Some(b), None) => (0, b.lines().count()),
-                    (None, None) => (0, 0),
-                };
-                ta += a;
-                tr += r;
+                let now = now_text.entry(f.path.clone()).or_insert_with(|| std::fs::read_to_string(&f.path).ok().map(|s| s.replace("\r\n", "\n"))).clone();
+                let hs = if f.known { hunks(f.before.as_deref().unwrap_or(""), now.as_deref().unwrap_or("")) } else { vec![] };
+                let (added, removed) = counts(&hs);
                 let rel = f.path.strip_prefix(&self.root).unwrap_or(&f.path).to_string_lossy().into_owned();
                 let tag = match (&f.before, &now) {
-                    (None, Some(_)) => " (new)",
+                    (None, Some(_)) if f.known => " (new)",
                     (Some(_), None) => " (deleted)",
                     _ => "",
                 };
-                files.push(TurnRow { turn: t.id, file: Some(f.path.clone()), label: format!("{rel}{tag}"), added: a, removed: r, known: f.known });
+                files.push(FileView { path: f.path.clone(), label: format!("{rel}{tag}"), known: f.known, added, removed, hunks: hs });
             }
             let prompt = if t.prompt.is_empty() { "(prompt not captured)".to_string() } else { t.prompt.lines().next().unwrap_or("").chars().take(80).collect() };
-            let ago = t.started_at.elapsed().map(fmt_ago).unwrap_or_default();
-            let state = if t.ended { "" } else { " · running" };
-            rows.push(TurnRow {
-                turn: t.id,
-                file: None,
-                label: format!("{prompt}  ({ago}, {} file{}{state})", t.files.len(), if t.files.len() == 1 { "" } else { "s" }),
-                added: ta,
-                removed: tr,
-                known: t.files.iter().all(|f| f.known),
-            });
-            rows.extend(files);
+            let when = t.started_at.elapsed().map(fmt_ago).unwrap_or_default();
+            let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+            out.push(TurnView { id: t.id, prompt, when, running: !t.ended, added, removed, files });
         }
-        rows
+        out
     }
 
     /// The turns dialog (Ctrl+Alt+Z). Returns whether it should close.
-    pub(super) fn turns_ui(&mut self, ui: &mut egui::Ui, selected: &mut usize, rows: &mut Vec<TurnRow>, up: bool, down: bool, enter: bool) -> bool {
-        ui.label(RichText::new("AI turns: what each prompt changed").strong());
-        ui.label(RichText::new("u undo the turn · x undo the file · Enter open · Esc close").color(c(col::DIM)).size(12.0));
+    pub(super) fn turns_ui(&mut self, ui: &mut egui::Ui, v: &mut TurnsView, up: bool, down: bool, enter: bool) -> bool {
+        let width = (ui.ctx().content_rect().width() - 40.0).min(1300.0);
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("AI turns").strong());
+            ui.label(RichText::new("Tab next column · u undo the turn · x undo the file · r undo the change · Enter open · Esc close").size(11.5).color(c(col::DIM)));
+        });
         ui.add_space(4.0);
-        if rows.is_empty() {
-            ui.label(RichText::new("No turns yet. Each prompt you send to the agent becomes one, listing the files it changed.").color(c(col::DIM)));
+        if v.turns.is_empty() {
+            ui.label(RichText::new("No AI changes yet. Each prompt you send that changes files becomes a turn here, with undo.").color(c(col::DIM)));
             return false;
         }
-        if up {
-            *selected = selected.saturating_sub(1);
-        }
-        if down {
-            *selected = (*selected + 1).min(rows.len() - 1);
-        }
-        let (u, x) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::U), i.consume_key(Modifiers::NONE, Key::X)));
-        let mut action: Option<(&'static str, usize)> = None;
-        egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (i, r) in rows.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                if i == *selected {
-                    ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
-                }
-                let indent = if r.file.is_some() { 26.0 } else { 8.0 };
-                let color = if r.file.is_some() { c(col::TEXT) } else { c(col::ACCENT) };
-                ui.painter().text(rect.left_center() + vec2(indent, 0.0), egui::Align2::LEFT_CENTER, &r.label, FontId::proportional(13.0), color);
-                let counts = if r.known { format!("+{} −{}", r.added, r.removed) } else { "can't undo".into() };
-                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, counts, FontId::monospace(12.0), c(col::DIM));
-                if resp.clicked() {
-                    *selected = i;
-                }
-                if resp.double_clicked() {
-                    action = Some(("open", i));
-                }
-            }
+        let (tab, shift_tab, j, k, u, x, r, y) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::J),
+                i.consume_key(Modifiers::NONE, Key::K),
+                i.consume_key(Modifiers::NONE, Key::U),
+                i.consume_key(Modifiers::NONE, Key::X),
+                i.consume_key(Modifiers::NONE, Key::R),
+                i.consume_key(Modifiers::NONE, Key::Y),
+            )
         });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Undo turn (u)").clicked() {
-                action = Some(("turn", *selected));
+        // A question waits: y does it, any other key (or the buttons) drops it.
+        if let Some((q, turn, only)) = v.confirm.clone() {
+            let mut answer = None;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(q).color(c(col::WARN)));
+                if ui.button("Undo anyway (y)").clicked() || y {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel (n)").clicked() || ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, key, .. } if *key != Key::Y))) {
+                    answer = answer.or(Some(false));
+                }
+            });
+            match answer {
+                Some(true) => {
+                    v.confirm = None;
+                    self.turns_undo(v, turn, only.as_deref());
+                }
+                Some(false) => v.confirm = None,
+                None => return false,
             }
-            if rows.get(*selected).is_some_and(|r| r.file.is_some()) && ui.button("Undo file (x)").clicked() {
-                action = Some(("file", *selected));
+            return false;
+        }
+        if tab {
+            v.focus = (v.focus + 1) % 3;
+        }
+        if shift_tab {
+            v.focus = (v.focus + 2) % 3;
+        }
+        let d: isize = if up || k { -1 } else if down || j { 1 } else { 0 };
+        v.ti = v.ti.min(v.turns.len() - 1);
+        let step = |i: &mut usize, n: usize| *i = (*i as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+        if d != 0 {
+            match v.focus {
+                0 => {
+                    step(&mut v.ti, v.turns.len());
+                    (v.fi, v.hi) = (0, 0);
+                }
+                1 => {
+                    step(&mut v.fi, v.turns[v.ti].files.len());
+                    v.hi = 0;
+                }
+                _ => {
+                    let n = v.turns[v.ti].files.get(v.fi).map_or(0, |f| f.hunks.len());
+                    step(&mut v.hi, n);
+                }
             }
+        }
+        v.fi = v.fi.min(v.turns[v.ti].files.len().saturating_sub(1));
+        let mut open: Option<(PathBuf, usize)> = None;
+        let h = (ui.ctx().content_rect().height() - 160.0).clamp(240.0, 640.0);
+        let left_w = (width * 0.36).max(300.0);
+        let sel_bg = |active: bool| if active { c(col::SELECTION_BG) } else { c(col::SEGMENT_BG) };
+        let mut click: Option<(u8, usize, usize, bool)> = None; // (column, turn, file, double)
+        ui.horizontal_top(|ui| {
+            // Turns and, under them, the selected turn's files.
+            ui.allocate_ui(vec2(left_w, h), |ui| {
+                ui.set_width(left_w);
+                let turns_h = h * 0.5;
+                egui::ScrollArea::vertical().id_salt("turns-list").max_height(turns_h).auto_shrink([false, false]).show(ui, |ui| {
+                    for (i, t) in v.turns.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                        if i == v.ti {
+                            ui.painter().rect_filled(rect, 3.0, sel_bg(v.focus == 0));
+                            if d != 0 && v.focus == 0 {
+                                resp.scroll_to_me(None);
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
+                        }
+                        let p = ui.painter_at(rect);
+                        p.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, &t.prompt, FontId::proportional(13.0), c(col::TEXT));
+                        let state = if t.running { " · running" } else { "" };
+                        let n = t.files.len();
+                        p.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("{} · {n} file{}{state}", t.when, if n == 1 { "" } else { "s" }), FontId::proportional(11.0), c(col::DIM));
+                        p.text(rect.right_bottom() - vec2(6.0, 4.0), egui::Align2::RIGHT_BOTTOM, format!("+{} −{}", t.added, t.removed), FontId::monospace(11.0), c(col::DIM));
+                        if resp.clicked() {
+                            click = Some((0, i, 0, false));
+                        }
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("turns-files").max_height(h - turns_h - 8.0).auto_shrink([false, false]).show(ui, |ui| {
+                    for (i, f) in v.turns[v.ti].files.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                        if i == v.fi {
+                            ui.painter().rect_filled(rect, 3.0, sel_bg(v.focus == 1));
+                            if d != 0 && v.focus == 1 {
+                                resp.scroll_to_me(None);
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
+                        }
+                        let p = ui.painter_at(rect);
+                        p.text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &f.label, FontId::proportional(13.0), c(col::TEXT));
+                        let counts = if f.known { format!("+{} −{}", f.added, f.removed) } else { "can't undo".into() };
+                        p.text(rect.right_center() - vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, counts, FontId::monospace(11.0), c(col::DIM));
+                        if resp.clicked() || resp.double_clicked() {
+                            click = Some((1, v.ti, i, resp.double_clicked()));
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            // The selected file's changes.
+            ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
+                egui::ScrollArea::both().id_salt("turns-changes").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                    let Some(f) = v.turns[v.ti].files.get(v.fi) else { return };
+                    if !f.known {
+                        ui.label(RichText::new("Its content before the turn isn't known (too large, or not text).").color(c(col::DIM)));
+                        return;
+                    }
+                    if f.hunks.is_empty() {
+                        ui.label(RichText::new("No changes left from this turn (undone, or changed back).").color(c(col::DIM)));
+                    }
+                    for (i, hk) in f.hunks.iter().enumerate() {
+                        let active = i == v.hi;
+                        let fr = Frame::new()
+                            .stroke(egui::Stroke::new(1.0, if active { if v.focus == 2 { c(col::ACCENT) } else { c(col::BORDER) } } else { egui::Color32::TRANSPARENT }))
+                            .corner_radius(3.0)
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(format!("@@ line {}", hk.new_start + 1)).monospace().size(11.5).color(c(col::ACCENT)));
+                                for (tag, lines) in [('-', &hk.removed), ('+', &hk.added)] {
+                                    let bg = if tag == '+' { c(col::DIFF_ADDED_BG) } else { c(col::DIFF_REMOVED_BG) };
+                                    for l in lines {
+                                        Frame::new().fill(bg).show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(RichText::new(format!("{tag} {l}")).monospace().size(12.0).color(c(col::TEXT)));
+                                        });
+                                    }
+                                }
+                            });
+                        let resp = ui.interact(fr.response.rect, ui.scope_id().with(("turn-hunk", i)), Sense::click());
+                        if active && d != 0 && v.focus == 2 {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() || resp.double_clicked() {
+                            click = Some((2, v.ti, i, resp.double_clicked()));
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            });
         });
-        if u {
-            action = Some(("turn", *selected));
+        if let Some((col_, t, i, double)) = click {
+            v.focus = col_;
+            match col_ {
+                0 => (v.ti, v.fi, v.hi) = (t, 0, 0),
+                1 => (v.fi, v.hi) = (i, 0),
+                _ => v.hi = i,
+            }
+            if double && let Some(f) = v.turns[v.ti].files.get(v.fi) {
+                let line = if col_ == 2 { f.hunks.get(i) } else { f.hunks.first() }.map_or(0, |h| h.new_start);
+                open = Some((f.path.clone(), line));
+            }
         }
-        if x && rows.get(*selected).is_some_and(|r| r.file.is_some()) {
-            action = Some(("file", *selected));
+        let turn = &v.turns[v.ti];
+        let file = turn.files.get(v.fi);
+        if enter && let Some(f) = file {
+            let h = if v.focus == 2 { f.hunks.get(v.hi) } else { f.hunks.first() };
+            open = Some((f.path.clone(), h.map_or(0, |h| h.new_start)));
         }
-        if enter && rows.get(*selected).is_some_and(|r| r.file.is_some()) {
-            action = Some(("open", *selected));
-        }
-        let Some((what, i)) = action else { return false };
-        let row = rows[i].clone();
-        match what {
-            "open" => {
-                if let Some(p) = row.file {
-                    self.record_jump();
-                    self.open_file(&p);
-                    return true;
+        if (u || x || r) && turn.running {
+            // Undoing while the AI still writes would race its next edit (and lose it, or ours).
+            self.notify("The AI is still working on this turn: undo once it has finished", NoticeKind::Warn);
+        } else if u || x {
+            let only = if x { file.map(|f| vec![f.path.clone()]) } else { None };
+            if x && file.is_some_and(|f| !f.known) {
+                self.notify("Can't undo this file: its content before the turn isn't known", NoticeKind::Warn);
+            } else if !x || only.is_some() {
+                let id = turn.id;
+                let full = self.rv.turns.turns.iter().find(|t| t.id == id).cloned();
+                let edited: Vec<PathBuf> = full.map(|t| self.rv.turns.edited_since(&t)).unwrap_or_default().into_iter().filter(|p| only.as_ref().is_none_or(|o| o.contains(p))).collect();
+                if edited.is_empty() {
+                    self.turns_undo(v, id, only.as_deref());
+                } else {
+                    v.confirm = Some((format!("{} file(s) changed since this turn; undo anyway and lose those edits?", edited.len()), id, only));
                 }
             }
-            "turn" | "file" => {
-                let Some(turn) = self.rv.turns.turns.iter().find(|t| t.id == row.turn).cloned() else { return false };
-                let only: Option<Vec<PathBuf>> = if what == "file" { row.file.clone().map(|p| vec![p]) } else { None };
-                let edited: Vec<PathBuf> = self.rv.turns.edited_since(&turn).into_iter().filter(|p| only.as_ref().is_none_or(|o| o.contains(p))).collect();
-                if !edited.is_empty() && !self.confirm_turn_undo {
-                    self.confirm_turn_undo = true;
-                    self.notify(format!("{} changed since that turn; press again to undo anyway (those edits are lost)", edited.len()), NoticeKind::Warn);
-                    return false;
-                }
-                self.confirm_turn_undo = false;
-                // Unsaved edits in those files would hide the undo: save them first.
-                self.save_all_buffers();
-                let n = self.rv.turns.undo(row.turn, only.as_deref());
-                self.notify(format!("Undid {n} file{}", if n == 1 { "" } else { "s" }), NoticeKind::Info);
-                *rows = self.turn_rows();
-                *selected = (*selected).min(rows.len().saturating_sub(1));
+        } else if r && let Some(f) = file {
+            let (id, path, i) = (turn.id, f.path.clone(), v.hi);
+            self.save_all_buffers();
+            let rel = f.label.clone();
+            if !f.hunks.is_empty() && self.rv.turns.undo_hunk(id, &path, i) {
+                self.notify(format!("Undid change {} in {rel}", i + 1), NoticeKind::Info);
+                self.turns_reload(v);
+            } else {
+                self.notify("Can't undo this change", NoticeKind::Warn);
             }
-            _ => {}
+        }
+        if let Some((path, line)) = open {
+            self.record_jump();
+            self.open_file(&path);
+            self.caret_to_line(line);
+            return true;
         }
         false
     }
 
+    fn turns_undo(&mut self, v: &mut TurnsView, turn: u64, only: Option<&[PathBuf]>) {
+        // Unsaved edits in those files would hide the undo: save them first.
+        self.save_all_buffers();
+        let n = self.rv.turns.undo(turn, only);
+        let what = match only {
+            Some([p]) => p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().into_owned(),
+            _ => format!("{n} file{}", if n == 1 { "" } else { "s" }),
+        };
+        let when = v.turns.iter().find(|t| t.id == turn).map(|t| format!(" from {}", t.when)).unwrap_or_default();
+        self.notify(format!("Undid {what}{when}"), NoticeKind::Info);
+        self.turns_reload(v);
+    }
+
+    fn turns_reload(&mut self, v: &mut TurnsView) {
+        v.turns = self.turn_views();
+        v.ti = v.ti.min(v.turns.len().saturating_sub(1));
+    }
+
     pub(super) fn open_turns(&mut self) {
-        self.confirm_turn_undo = false;
-        self.modal = Some(Modal::Turns { selected: 0, rows: self.turn_rows() });
+        let turns = self.turn_views();
+        self.modal = Some(Modal::Turns(Box::new(TurnsView { turns, ti: 0, fi: 0, hi: 0, focus: 0, confirm: None })));
     }
 }
 
