@@ -13,6 +13,7 @@ mod preview;
 mod nav;
 mod formatting;
 mod workspace;
+mod agents;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
 
@@ -83,6 +84,13 @@ enum ConfirmAction {
     Cancel,
     Publish(String),
     ForceDeleteBranch(String),
+    /// Closing a worktree agent's tab: review & merge first, remove its worktree, or keep it.
+    WorktreeMerge(u64),
+    WorktreeRemove(u64),
+    WorktreeKeep(u64),
+    /// After a merge: remove the worktree and branch and close the tab, or keep them.
+    MergedRemove(u64, PathBuf, String),
+    MergedKeep(u64, String),
 }
 
 enum Modal {
@@ -90,6 +98,8 @@ enum Modal {
     Palette { query: String, selected: usize },
     GotoLine { text: String },
     Confirm { title: String, body: String, options: Vec<(String, ConfirmAction)> },
+    /// Review & merge a worktree agent's work.
+    Merge(Box<agents::MergeView>),
     Turns { selected: usize, rows: Vec<review::TurnRow> },
     Compare { title: String, rows: Vec<(char, String)> },
     History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize },
@@ -445,7 +455,12 @@ impl CopaneApp {
             "ai.reviewChanges" => self.review_changes(),
             "ai.nextAgent" => self.ai.cycle(1),
             "ai.prevAgent" => self.ai.cycle(-1),
-            "ai.closeAgent" => self.ai.close_active(),
+            "ai.closeAgent" => {
+                if let Some(id) = self.ai.sessions.get(self.ai.active).map(|s| s.id) {
+                    self.close_worktree_tab(id);
+                }
+            }
+            "ai.mergeAgent" => self.merge_command(ctx),
             "ai.copySelection" => match self.ai.selection_text() {
                 Some(t) => ctx.copy_text(t),
                 None => self.notify("Nothing selected: drag in the AI pane to select", NoticeKind::Info),
@@ -599,6 +614,11 @@ impl CopaneApp {
             }
             ConfirmAction::Leave(how) => self.leave_now(how, ctx),
             ConfirmAction::Cancel => {}
+            a @ (ConfirmAction::WorktreeMerge(_)
+            | ConfirmAction::WorktreeRemove(_)
+            | ConfirmAction::WorktreeKeep(_)
+            | ConfirmAction::MergedRemove(..)
+            | ConfirmAction::MergedKeep(..)) => self.worktree_confirm(a, ctx),
             ConfirmAction::Publish(b) => self.publish(b),
             ConfirmAction::ForceDeleteBranch(b) => self.force_delete_branch(b),
         }
@@ -1068,6 +1088,9 @@ impl CopaneApp {
                 self.notify(format!("No such file: {}", path.display()), NoticeKind::Warn);
             }
         }
+        if let Some(id) = out.close_worktree {
+            self.close_worktree_tab(id);
+        }
         if let Some(id) = out.run_command {
             self.run(id, ui.ctx());
         }
@@ -1081,6 +1104,13 @@ impl CopaneApp {
             }
             if let Some(a) = chosen {
                 self.run_menu(a, ctx);
+            }
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Merge(_))) {
+            let Some(Modal::Merge(mut v)) = self.modal.take() else { return };
+            if self.merge_ui(ctx, &mut v) && self.modal.is_none() {
+                self.modal = Some(Modal::Merge(v));
             }
             return;
         }
@@ -1258,6 +1288,7 @@ impl CopaneApp {
                             close = true;
                         }
                     }
+                    Modal::Merge(_) => {}
                     Modal::Confirm { title, body, options } => {
                         ui.label(RichText::new(title.as_str()).strong().size(15.0));
                         ui.label(RichText::new(body.as_str()).color(c(col::DIM)));
@@ -1265,7 +1296,10 @@ impl CopaneApp {
                         ui.horizontal(|ui| {
                             for (i, (label, action)) in options.iter().enumerate() {
                                 let b = egui::Button::new(label.as_str()).fill(if i == 0 { c(col::ACCENT_DIM) } else { c(col::SEGMENT_BG) });
-                                if ui.add(b).clicked() || (i == 0 && enter) {
+                                // "Remove worktree (r)": its letter picks it.
+                                let letter = label.strip_suffix(')').and_then(|l| l.rsplit_once('(')).map(|(_, k)| k).filter(|k| k.len() == 1).and_then(Key::from_name);
+                                let by_key = letter.is_some_and(|k| ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, k)));
+                                if ui.add(b).clicked() || (i == 0 && enter) || by_key {
                                     confirm = Some(action.clone());
                                 }
                             }

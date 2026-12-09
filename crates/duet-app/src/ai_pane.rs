@@ -53,11 +53,29 @@ pub struct Session {
     submitted_at: Option<Instant>,
     /// How the latest stretch of output ended, since the prompt.
     quiet_end: Option<StretchEnd>,
+    /// A worktree agent: its branch (`duet/claude-2`), its worktree folder, and how many files
+    /// it changed since the branch split off (the tab's "· N").
+    pub branch: Option<String>,
+    pub worktree: Option<PathBuf>,
+    pub changes: Option<usize>,
 }
 
 impl Session {
     pub fn is_agent(&self) -> bool {
         matches!(self.kind, Kind::Agent { .. })
+    }
+    /// The worktree a worktree agent works in.
+    pub fn worktree_dir(&self) -> Option<PathBuf> {
+        self.branch.as_ref()?;
+        Some(self.worktree.clone().unwrap_or_else(|| self.cwd.clone()))
+    }
+    /// The tab's label: `claude ⎇ claude-2 · 3` for a worktree agent with 3 changed files.
+    pub fn label(&self) -> String {
+        let mut l = duet_core::worktree::msg::tab_label(&self.name, self.branch.as_deref());
+        if let Some(n) = self.changes.filter(|n| *n > 0) {
+            l.push_str(&format!(" · {n}"));
+        }
+        l
     }
     pub fn running(&self) -> bool {
         self.term.as_ref().is_some_and(|t| t.exited().is_none())
@@ -74,6 +92,8 @@ pub struct PaneOutput {
     pub run_command: Option<&'static str>,
     /// An agent went quiet (not on a question): the turn is over.
     pub turn_end: bool,
+    /// A worktree agent's tab is to close: the app asks what to do with its worktree.
+    pub close_worktree: Option<u64>,
 }
 
 struct Cell {
@@ -99,6 +119,22 @@ pub struct AiPane {
     pending_submit: Option<(u64, Instant)>,
     /// Keeps watching the agents while the window draws no frames.
     sentinel: Sentinel,
+    /// The project's git repository (worktree agents need one).
+    repo: Option<duet_core::git::GitRepo>,
+    /// Worktrees left by earlier agents, for "Resume" (read when the + menu opens).
+    leftovers: Vec<duet_core::worktree::Leftover>,
+    /// Results of git work done on threads (creating worktrees, counting changes).
+    wt_tx: std::sync::mpsc::Sender<WtMsg>,
+    wt_rx: std::sync::mpsc::Receiver<WtMsg>,
+    /// A notice from the + menu, shown by the next frame.
+    pending_notice: Option<(String, bool)>,
+}
+
+/// Git work for worktree agents, finished on a thread.
+enum WtMsg {
+    Created { name: String, command: String, args: Vec<String>, spot: duet_core::worktree::WorktreeSpot },
+    Failed(String),
+    Count { id: u64, n: usize },
 }
 
 fn now_ms() -> u64 {
@@ -108,7 +144,9 @@ fn now_ms() -> u64 {
 impl AiPane {
     pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
         let config_notify = config.notify;
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx) }
+        let (wt_tx, wt_rx) = std::sync::mpsc::channel();
+        let repo = duet_core::git::GitRepo::discover(&root);
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -189,6 +227,9 @@ impl AiPane {
             prompt: String::new(),
             submitted_at: None,
             quiet_end: None,
+            branch: None,
+            worktree: None,
+            changes: None,
         });
         self.active = self.sessions.len() - 1;
     }
@@ -334,6 +375,33 @@ impl AiPane {
         }
         let now = now_ms();
         self.sentinel.frame(&self.sessions);
+        if let Some(n) = self.pending_notice.take() {
+            out.notice = Some(n);
+        }
+        while let Ok(m) = self.wt_rx.try_recv() {
+            match m {
+                WtMsg::Created { name, command, args, spot } => {
+                    let (size, cell) = (self.current_size(), self.cell());
+                    let claude_session = ai::new_claude_session(&command, &args);
+                    self.add(name.clone(), Kind::Agent { command, args, claude_session }, spot.cwd.clone(), size, &cell);
+                    if let Some(s) = self.sessions.last_mut() {
+                        s.branch = Some(spot.branch.clone());
+                        s.worktree = Some(spot.path.clone());
+                        s.changes = Some(0);
+                    }
+                    out.clicked = true;
+                    out.notice = Some((duet_core::worktree::msg::created(&name, &spot.path, &spot.branch), false));
+                }
+                WtMsg::Failed(e) => out.notice = Some((duet_core::worktree::msg::create_failed(&e), true)),
+                WtMsg::Count { id, n } => {
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                        s.changes = Some(n);
+                    }
+                }
+            }
+        }
+        // Worktree agents that went quiet: their tabs' change counts are recounted.
+        let mut quiet = vec![];
         for (i, s) in self.sessions.iter_mut().enumerate() {
             let Some(t) = &s.term else { continue };
             if let Some(text) = t.take_clipboard() {
@@ -352,6 +420,9 @@ impl AiPane {
                 });
                 if end.is_some() {
                     s.quiet_end = end;
+                    if s.branch.is_some() {
+                        quiet.push(i);
+                    }
                 }
                 // A turn ends when the AI goes quiet (not on a question). The first moments after
                 // Enter don't count: the CLI may not have started answering yet.
@@ -391,6 +462,9 @@ impl AiPane {
                 }
                 s.error = err;
             }
+        }
+        for i in quiet {
+            self.recount(i);
         }
     }
 
@@ -794,7 +868,7 @@ impl AiPane {
             } else {
                 (col::GUTTER_FG, "Stopped")
             };
-            let galley = painter.layout_no_wrap(s.name.clone(), FontId::proportional(12.5), c(col::TEXT));
+            let galley = painter.layout_no_wrap(s.label(), FontId::proportional(12.5), c(col::TEXT));
             let w = galley.size().x + 46.0;
             let tab = Rect::from_min_size(pos2(x, rect.top() + 5.0), vec2(w, rect.height() - 10.0));
             let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click()).on_hover_text(tip);
@@ -849,7 +923,11 @@ impl AiPane {
         }
         if let Some(i) = close {
             self.active = i;
-            self.close_active();
+            match self.sessions.get(i) {
+                // A worktree agent: the app asks what happens to its worktree.
+                Some(s) if s.branch.is_some() => out.close_worktree = Some(s.id),
+                _ => self.close_active(),
+            }
         }
         if self.menu_open {
             self.menu(ui, plus, cell, if focused { events } else { &[] });
@@ -865,9 +943,26 @@ impl AiPane {
         // (section, icon, label, detail, hint, running, action)
         let mut items: Vec<(&str, &str, String, String, String, bool, Action)> = vec![];
         let agent_detail = |cmd: &str, args: &[String]| if args.is_empty() { cmd.to_string() } else { format!("{cmd} {}", args.join(" ")) };
-        items.push(("AGENTS", icon::ROBOT, display_name(&self.config.command), agent_detail(&self.config.command, &self.config.args), keys("ctrl+alt+n"), false, Action::Agent(self.config.command.clone(), self.config.args.clone())));
-        for a in &self.config.agents {
-            items.push(("AGENTS", icon::ROBOT, a.name.clone(), agent_detail(&a.command, &a.args), String::new(), false, Action::Agent(a.command.clone(), a.args.clone())));
+        // Each agent CLI, in the project or in a new git worktree (as copane).
+        let base = |cmd: &str| Path::new(cmd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cmd.to_string());
+        let mut choices: Vec<(String, String, Vec<String>)> = vec![(base(&self.config.command), self.config.command.clone(), self.config.args.clone())];
+        choices.extend(self.config.agents.iter().map(|a| (a.name.clone(), a.command.clone(), a.args.clone())));
+        for (i, (name, cmd, args)) in choices.iter().enumerate() {
+            let label = if i == 0 { display_name(cmd) } else { name.clone() };
+            let hint = if i == 0 { keys("ctrl+alt+n") } else { String::new() };
+            items.push(("AGENTS", icon::ROBOT, label, agent_detail(cmd, args), hint, false, Action::Agent(cmd.clone(), args.clone())));
+            if self.repo.is_some() {
+                let detail = "Its own branch and folder; review & merge its work after".to_string();
+                items.push(("AGENTS", icon::BRANCH, duet_core::worktree::msg::new_in_worktree(name), detail, String::new(), false, Action::AgentWorktree(name.clone(), cmd.clone(), args.clone())));
+            }
+        }
+        // Worktrees left from before (their tab closed, or Duet restarted): open one again.
+        let names: Vec<&str> = choices.iter().map(|c| c.0.as_str()).collect();
+        for l in self.leftovers.clone() {
+            let (name, cmd, args) = &choices[duet_core::worktree::resume_choice(&l.slug, &names)];
+            let label = duet_core::worktree::msg::resume(name, &l.branch);
+            let action = Action::Resume { name: name.clone(), command: cmd.clone(), args: duet_core::worktree::resume_args(cmd, args), leftover: l.clone() };
+            items.push(("AGENTS", icon::HISTORY, label, l.path.display().to_string(), String::new(), false, action));
         }
         items.push(("TERMINAL", icon::TERMINAL, "New terminal".into(), String::new(), keys("alt+`"), false, Action::Terminal));
         for s in self.services.clone().unwrap_or_default() {
@@ -950,6 +1045,15 @@ impl AiPane {
             self.started = true;
             match items.swap_remove(i).6 {
                 Action::Agent(cmd, args) => self.add_agent(cmd, args, size, cell),
+                Action::AgentWorktree(name, cmd, args) => self.new_worktree_agent(name, cmd, args),
+                Action::Resume { name, command, args, leftover } => {
+                    self.add(name, Kind::Agent { command, args, claude_session: None }, leftover.cwd.clone(), size, cell);
+                    if let Some(s) = self.sessions.last_mut() {
+                        s.branch = Some(leftover.branch.clone());
+                        s.worktree = Some(leftover.path.clone());
+                    }
+                    self.recount(self.sessions.len() - 1);
+                }
                 Action::Terminal => {
                     let n = self.sessions.iter().filter(|s| s.kind == Kind::Terminal).count();
                     let name = if n == 0 { "terminal".to_string() } else { format!("terminal {}", n + 1) };
@@ -967,9 +1071,69 @@ impl AiPane {
         }
     }
 
+    /// "New X in a git worktree": a worktree and branch made on a thread, then the agent's tab.
+    fn new_worktree_agent(&mut self, name: String, command: String, args: Vec<String>) {
+        let Some(repo) = self.repo.clone() else { return };
+        let start = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&format!("{name} "))).count() + 1;
+        let spot = duet_core::worktree::next_worktree(&repo, &self.root, &name, start);
+        self.pending_notice = Some((duet_core::worktree::msg::creating(&spot.path), false));
+        let (tx, root, ctx) = (self.wt_tx.clone(), self.root.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let msg = match duet_core::worktree::create_agent_worktree(&repo, &root, &name, start) {
+                Ok(spot) => WtMsg::Created { name, command, args, spot },
+                Err(e) => WtMsg::Failed(e),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Count a worktree agent's changed files (on a thread) for its tab.
+    fn recount(&mut self, i: usize) {
+        let Some(s) = self.sessions.get(i) else { return };
+        let (Some(repo), Some(branch), Some(dir)) = (self.repo.clone(), s.branch.clone(), s.worktree_dir()) else { return };
+        let (id, tx, ctx) = (s.id, self.wt_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(n) = duet_core::worktree::changed_count(&repo, &dir, &branch) {
+                let _ = tx.send(WtMsg::Count { id, n });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Recount a session's changes (after a merge kept its worktree).
+    pub fn recount_session(&mut self, id: u64) {
+        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.recount(i);
+        }
+    }
+
+    /// Stop a tab's program, keeping the tab (before its worktree is merged or removed).
+    pub fn stop_session(&mut self, id: u64) {
+        if let Some(t) = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.term.as_ref()) {
+            t.kill();
+        }
+    }
+
+    /// Close a tab by id.
+    pub fn close_session(&mut self, id: u64) {
+        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.active = i;
+            self.close_active();
+        }
+    }
+
+    pub fn repo(&self) -> Option<&duet_core::git::GitRepo> {
+        self.repo.as_ref()
+    }
+
     pub fn open_menu(&mut self) {
         self.menu_open = true;
         self.menu_sel = 0;
+        if let Some(repo) = &self.repo {
+            let open: Vec<&str> = self.sessions.iter().filter_map(|s| s.branch.as_deref()).collect();
+            self.leftovers = duet_core::worktree::leftover_worktrees(repo, &self.root, &open);
+        }
         self.services = Some(ai::services_for(&self.root, &self.config.services));
     }
 }
@@ -1065,6 +1229,9 @@ impl Drop for Sentinel {
 
 enum Action {
     Agent(String, Vec<String>),
+    /// (name, command, args): a new agent in its own git worktree.
+    AgentWorktree(String, String, Vec<String>),
+    Resume { name: String, command: String, args: Vec<String>, leftover: duet_core::worktree::Leftover },
     Terminal,
     Service(Service),
 }
