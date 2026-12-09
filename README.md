@@ -65,11 +65,45 @@ Prebuilt builds will be attached to each [GitHub release](https://github.com/kim
 
 | Platform | File |
 | --- | --- |
-| macOS, Apple silicon | `duet-darwin-arm64-app.zip`: unzip and move **Duet.app** to Applications |
+| macOS, Apple silicon | `duet-darwin-arm64-app.zip`: unzip and move **Duet.app** to `~/Applications` |
 | Linux x64 | `duet-linux-x64.tar.gz`: unpack and put `duet` on your `PATH` |
 
-The macOS app is not notarized yet. The first time, **right-click Duet.app → Open → Open**, or
-run `xattr -dr com.apple.quarantine /Applications/Duet.app`.
+#### macOS: if Duet won't open
+
+The macOS app is not signed with an Apple Developer ID or notarized yet, so macOS quarantines the
+download. Allowing it in **System Settings → Privacy & Security → Open Anyway** is not enough:
+macOS starts Duet, then holds it on a security check that never finishes, and no window appears.
+Remove the quarantine instead, once after each download:
+
+```sh
+xattr -dr com.apple.quarantine ~/Applications/Duet.app
+```
+
+Keep Duet in `~/Applications` (the Applications folder in your home folder), not the system
+`/Applications`: a copy in `/Applications` can stay stuck on that check even with the quarantine
+removed. Apps in `~/Applications` still show up in Spotlight, Launchpad and the Dock.
+
+If Duet still doesn't appear, open **Activity Monitor**, quit any `Duet` or `duet-bin` process
+left over from the failed launch, and open the app again.
+
+#### macOS: keep one copy
+
+Every copy of Duet.app has the same app ID (`dev.duet.app`). With more than one on your Mac
+(for example an old one in `/Applications`, the one in `~/Applications`, and a build in
+`target/release`), Finder, Spotlight and the Dock may open an
+older copy, and a copy that's already running gets focused in place of the one you clicked.
+To check which copies you have:
+
+```sh
+mdfind 'kMDItemCFBundleIdentifier == "dev.duet.app"'
+```
+
+Quit Duet, then delete every copy except `~/Applications/Duet.app`. `scripts/install.sh` links
+the `duet` command there; for a downloaded copy, link it yourself:
+
+```sh
+ln -sfn ~/Applications/Duet.app/Contents/MacOS/duet-bin ~/.local/bin/duet
+```
 
 ### Build from source
 
