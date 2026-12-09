@@ -10,6 +10,7 @@ mod review;
 mod projects;
 mod tree_ops;
 mod preview;
+mod nav;
 mod workspace;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
@@ -138,6 +139,8 @@ pub struct CopaneApp {
     confirm_turn_undo: bool,
     ed: editing::EditorState,
     pv: preview::Previews,
+    /// Back / forward through jumps.
+    nav: duet_core::nav::NavHistory,
     git: git::GitState,
     /// Commands run from the palette, most recent first.
     recent_cmds: Vec<&'static str>,
@@ -179,6 +182,7 @@ impl CopaneApp {
             confirm_turn_undo: false,
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
+            nav: duet_core::nav::NavHistory::new(),
             git: git::GitState::new(&root, ctx),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&root, &config, ctx),
@@ -396,6 +400,8 @@ impl CopaneApp {
             | "edit.duplicateLineUp" | "edit.duplicateLineDown" | "edit.toggleComment" | "edit.addComment" | "edit.removeComment"
             | "edit.trimWhitespace" => self.run_edit(id, ctx),
             "markdown.openPreview" => self.open_preview(),
+            "nav.back" => self.nav_back(),
+            "nav.forward" => self.nav_forward(),
             "markdown.togglePreviewSide" => self.toggle_preview_side(),
             "app.help" => self.modal = Some(Modal::Help),
             "ai.newAgent" | "ai.run" => {
@@ -1040,6 +1046,7 @@ impl CopaneApp {
         }
         if let Some((path, line, col)) = out.open_file {
             if path.is_file() {
+                self.record_jump();
                 self.open_file(&path);
                 if let Some(b) = self.buffers.active_mut() {
                     let pos = b.text.line_col_to_pos(line.saturating_sub(1), col.saturating_sub(1));
@@ -1170,6 +1177,7 @@ impl CopaneApp {
                             let mut it = text.split([':', ',']).map(|s| s.trim().parse::<usize>().ok());
                             if let Some(Some(line)) = it.next() {
                                 let colx = it.next().flatten().unwrap_or(1);
+                                self.record_jump();
                                 if let Some(b) = self.buffers.active_mut() {
                                     let pos = b.text.line_col_to_pos(line.saturating_sub(1), colx.saturating_sub(1));
                                     b.text.set_caret(pos);

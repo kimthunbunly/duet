@@ -458,6 +458,8 @@ impl CopaneApp {
     }
 
     pub(super) fn jump_to(&mut self, path: &Path, at: Position) {
+        // A jump: remember where we were so Back comes here.
+        self.record_jump();
         if self.buffers.by_path(path).is_none_or(|b| self.buffers.active_id() != Some(b.id)) {
             self.open_file(path);
         }

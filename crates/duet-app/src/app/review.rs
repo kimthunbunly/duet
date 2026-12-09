@@ -607,6 +607,7 @@ impl CopaneApp {
         match what {
             "open" => {
                 if let Some(p) = row.file {
+                    self.record_jump();
                     self.open_file(&p);
                     return true;
                 }

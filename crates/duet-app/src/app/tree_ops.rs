@@ -154,6 +154,7 @@ impl CopaneApp {
         match fileops::move_path(from, to_dir) {
             Ok(to) => {
                 self.tree.renamed(from, &to);
+                self.nav.rename_path(from, &to);
                 self.tree.reveal(&to);
                 self.forget_file_list();
                 let rel = self.rel(&to);
@@ -199,6 +200,7 @@ impl CopaneApp {
                 };
                 self.focus = Focus::Tree;
                 self.tree.renamed(from, &to);
+                self.nav.rename_path(from, &to);
                 self.tree.reveal(&to);
                 self.forget_file_list();
                 let rel = self.rel(&to);
