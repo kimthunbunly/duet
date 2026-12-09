@@ -96,6 +96,13 @@ enum ConfirmAction {
     MergedKeep(u64, String),
     /// The SEARCH tab's Replace all.
     SearchReplaceAll,
+    /// Source control: nothing staged, stage everything and commit.
+    StageAllCommit,
+    DiscardAll,
+    DiscardFile(PathBuf, bool),
+    DeleteBranch(String),
+    /// Switch to (or create: .1) a branch, saving all first (.2).
+    SwitchBranch(String, bool, bool),
 }
 
 enum Modal {
@@ -107,7 +114,7 @@ enum Modal {
     Merge(Box<agents::MergeView>),
     Turns { selected: usize, rows: Vec<review::TurnRow> },
     Compare { title: String, rows: Vec<(char, String)> },
-    History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize },
+    History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize, diff: Option<(usize, String)> },
     Branches { query: String, selected: usize, list: Vec<duet_core::git::Branch>, delete: bool },
     /// Problems, references, symbols in a file.
     Locations { title: String, query: String, selected: usize, rows: Vec<lsp::LocRow> },
@@ -651,6 +658,15 @@ impl CopaneApp {
             ConfirmAction::Publish(b) => self.publish(b),
             ConfirmAction::ForceDeleteBranch(b) => self.force_delete_branch(b),
             ConfirmAction::SearchReplaceAll => self.search_replace_all(),
+            ConfirmAction::StageAllCommit => self.finish_commit(true),
+            ConfirmAction::DiscardAll => self.discard_all(),
+            ConfirmAction::DiscardFile(p, untracked) => self.discard_file(p, untracked),
+            ConfirmAction::DeleteBranch(name) => self.delete_branch(name),
+            ConfirmAction::SwitchBranch(name, create, save) => {
+                if !save || self.save_all_buffers() {
+                    self.switch_branch(name, create);
+                }
+            }
         }
     }
 
@@ -1302,7 +1318,7 @@ impl CopaneApp {
                         }
                     }
                     Modal::Compare { title, rows } => editing::compare_ui(ui, title, rows),
-                    Modal::History { title, path, entries, selected } => self.history_ui(ui, title, path, entries, selected, up, down, enter),
+                    Modal::History { title, path, entries, selected, diff } => self.history_ui(ui, title, path, entries, selected, diff, up, down, enter),
                     Modal::Locations { title, query, selected, rows } => {
                         if self.locations_ui(ui, title, query, selected, rows, up, down, enter) {
                             close = true;

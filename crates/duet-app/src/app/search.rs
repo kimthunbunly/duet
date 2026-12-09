@@ -326,7 +326,7 @@ impl CopaneApp {
         self.modal = Some(Modal::Confirm {
             title: "Replace in files".into(),
             body,
-            options: vec![("y  Replace all".into(), ConfirmAction::SearchReplaceAll), ("n  Cancel".into(), ConfirmAction::Cancel)],
+            options: vec![("Replace all (y)".into(), ConfirmAction::SearchReplaceAll), ("Cancel (n)".into(), ConfirmAction::Cancel)],
         });
     }
 

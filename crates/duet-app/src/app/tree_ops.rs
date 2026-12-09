@@ -26,6 +26,11 @@ pub enum MenuAction {
     OpenPreview(PathBuf),
     /// Run a command (the editor's menu).
     Run(&'static str),
+    /// Source control rows: open, stage / unstage (.1: staged now), discard (.1: untracked), history.
+    ScmOpen(PathBuf),
+    ScmStage(PathBuf, bool),
+    ScmDiscard(PathBuf, bool),
+    ScmHistory(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +352,10 @@ impl CopaneApp {
                 self.focus = Focus::Editor;
             }
             MenuAction::Run(id) => self.run(id, ctx),
+            MenuAction::ScmOpen(p) => self.open_file(&p),
+            MenuAction::ScmStage(p, staged) => self.toggle_stage(p, staged),
+            MenuAction::ScmDiscard(p, untracked) => self.discard_file_ask(p, untracked),
+            MenuAction::ScmHistory(p) => self.file_history(p),
         }
     }
 

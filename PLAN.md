@@ -152,14 +152,14 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
 2. ✅ File tree operations: new file / folder (`a`, `A`, `/` makes folders), rename (`r`, F2),
    delete (Del, Cmd+Backspace on a Mac, confirm), drag-move (confirm), Esc, Shift+Alt+R;
    single click keeps tree focus, double-click focuses the editor; opening jumps to the first
-   AI change. Tree right-click menu as copane (editor menu still to do). Not yet checked by
+   AI change. Tree right-click menu as copane. Not yet checked by
    hand in the GUI.
 3. ✅ Context menus: tree and editor (definition, references, quick fix,
    cut / copy / paste / select all, send to AI, explain, fix bugs, write tests, preview).
-4. Formatter chain: `editor.formatter` auto | prettier | bun | lsp, with copane's notices; the
+4. ✅ Formatter chain: `editor.formatter` auto | prettier | bun | lsp, with copane's notices; the
    same chain on save.
-5. Indent unit detection (tabs vs spaces, width 2–8) for Tab, Enter, indent / outdent, guides.
-6. Navigation history (`nav.back` / `nav.forward`), recorded on every jump.
+5. ✅ Indent unit detection (tabs vs spaces, width 2–8) for Tab, Enter, indent / outdent, guides.
+6. ✅ Navigation history (`nav.back` / `nav.forward`), recorded on every jump.
 7. ✅ Ask-AI actions type the prompt without submitting, copane's wording; quick fix offers
    "Ask AI to fix".
 8. ✅ Committing accepts AI changes (review follows git).
@@ -169,8 +169,8 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
     keeps adding a caret: copane's Alt-click was a stand-in for terminals that keep Ctrl-click.)
 11. ✅ AI pane: copy on mouse release, clicks forwarded to the CLI, the last agent can't be closed,
     trust question pulls focus, a shell exiting 0 closes its tab, dev server restart button.
-12. Worktree agents and the merge dialog (`ai.mergeAgent`).
-13. Source control: "stage all and commit?", discard all, row menu, keyboard navigation,
+12. ✅ Worktree agents and the merge dialog (`ai.mergeAgent`).
+13. ✅ Source control: "stage all and commit?", discard all, row menu, keyboard navigation,
     branch delete confirm, save before switching, history with diff pane, `y` copies sha.
 14. Unused config keys: autocomplete, parameterHints, editor.startHidden, copyOnSelect,
     smoothScrolling, git.scanDepth / detectSubmodules (multi-repo).

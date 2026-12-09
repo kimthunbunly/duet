@@ -38,6 +38,8 @@ pub enum Msg {
     Show { title: String, text: String },
     Branches { list: Vec<Branch>, delete: bool },
     DeleteFailed { name: String, error: String, unmerged: bool },
+    /// The history dialog's diff of the commit at this row.
+    HistoryDiff(usize, String, String),
     /// HEAD's text of the files with unreviewed AI changes (None: not in HEAD).
     HeadTexts(Vec<(PathBuf, Option<String>)>),
 }
@@ -58,14 +60,16 @@ pub struct Panel {
     pub selected: Option<(PathBuf, bool)>,
     pub diff: Option<(PathBuf, bool, String)>,
     pub busy: Option<String>,
-    /// Discard asks twice.
-    confirm_discard: Option<PathBuf>,
     /// Put the keyboard in the message box on the next frame.
     pub focus_message: bool,
+    /// The keyboard is in the file list (not the message box) while the panel has focus.
+    pub list_focus: bool,
 }
 
 pub struct GitState {
     pub repo: Option<GitRepo>,
+    /// The history row whose diff is being fetched.
+    history_wanted: Option<usize>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -97,6 +101,7 @@ impl GitState {
     pub fn new(root: &Path, ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
         Self {
+            history_wanted: None,
             repo: GitRepo::discover(root),
             tx,
             rx,
@@ -388,7 +393,16 @@ impl CopaneApp {
                 if entries.is_empty() {
                     self.notify("No history", NoticeKind::Info);
                 } else {
-                    self.modal = Some(Modal::History { title, path, entries, selected: 0 });
+                    self.git.history_wanted = None;
+                    self.modal = Some(Modal::History { title, path, entries, selected: 0, diff: None });
+                }
+            }
+            Msg::HistoryDiff(i, sha, text) => {
+                self.git.history_wanted = None;
+                if let Some(Modal::History { diff, entries, .. }) = &mut self.modal
+                    && entries.get(i).is_some_and(|e| e.sha == sha)
+                {
+                    *diff = Some((i, text));
                 }
             }
             Msg::Show { title, text } => self.modal = Some(Modal::Compare { title, rows: diff_rows(&text) }),
@@ -692,10 +706,16 @@ impl CopaneApp {
 
     // ---- dialogs ----
 
-    /// Commit history: Enter or double-click shows the commit.
+    /// Commit history: the commits, and beside them the selected one's diff. Enter or a
+    /// double-click opens it full size; `y` copies its sha.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn history_ui(&mut self, ui: &mut egui::Ui, title: &str, path: &Option<PathBuf>, entries: &[LogEntry], selected: &mut usize, up: bool, down: bool, enter: bool) {
-        ui.label(RichText::new(title).strong());
+    pub(super) fn history_ui(&mut self, ui: &mut egui::Ui, title: &str, path: &Option<PathBuf>, entries: &[LogEntry], selected: &mut usize, diff: &mut Option<(usize, String)>, up: bool, down: bool, enter: bool) {
+        let width = (ui.ctx().content_rect().width() - 40.0).min(1200.0);
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.label(RichText::new("↑↓ select · Enter opens · y copies the sha · Esc closes").size(11.5).color(c(col::DIM)));
+        });
         ui.add_space(4.0);
         if up {
             *selected = selected.saturating_sub(1);
@@ -703,31 +723,77 @@ impl CopaneApp {
         if down {
             *selected = (*selected + 1).min(entries.len().saturating_sub(1));
         }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Y))
+            && let Some(e) = entries.get(*selected)
+        {
+            ui.ctx().copy_text(e.sha.clone());
+            self.notify(format!("Copied {}", e.sha), NoticeKind::Info);
+        }
         let mut open = enter.then_some(*selected);
-        egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (i, e) in entries.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                if i == *selected {
-                    ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
-                    if up || down {
-                        resp.scroll_to_me(None);
+        let list_w = (width * 0.42).max(320.0);
+        let h = (ui.ctx().content_rect().height() - 160.0).clamp(240.0, 640.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(vec2(list_w, h), |ui| {
+                egui::ScrollArea::vertical().id_salt("history-list").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                    for (i, e) in entries.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                        if i == *selected {
+                            ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
+                            if up || down {
+                                resp.scroll_to_me(None);
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
+                        }
+                        let p = ui.painter_at(rect);
+                        let subject: String = e.subject.chars().take(60).collect();
+                        p.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, subject, egui::FontId::proportional(13.0), c(col::TEXT));
+                        p.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, &e.sha, egui::FontId::monospace(11.0), c(col::ACCENT));
+                        p.text(rect.right_bottom() - vec2(6.0, 4.0), egui::Align2::RIGHT_BOTTOM, format!("{} · {}", e.author, e.when), egui::FontId::proportional(11.0), c(col::DIM));
+                        if resp.clicked() {
+                            *selected = i;
+                        }
+                        if resp.double_clicked() {
+                            open = Some(i);
+                        }
                     }
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
-                }
-                let p = ui.painter();
-                p.text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &e.sha, egui::FontId::monospace(12.0), c(col::ACCENT));
-                let subject: String = e.subject.chars().take(70).collect();
-                p.text(rect.left_center() + vec2(80.0, 0.0), egui::Align2::LEFT_CENTER, subject, egui::FontId::proportional(13.0), c(col::TEXT));
-                p.text(rect.right_center() - vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{} · {}", e.author, e.when), egui::FontId::proportional(11.5), c(col::DIM));
-                if resp.clicked() {
-                    *selected = i;
-                }
-                if resp.double_clicked() {
-                    open = Some(i);
-                }
-            }
+                });
+            });
+            ui.separator();
+            ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
+                egui::ScrollArea::both().id_salt("history-diff").max_height(h).auto_shrink([false, false]).show(ui, |ui| match diff {
+                    Some((i, text)) if *i == *selected => {
+                        for (tag, line) in diff_rows(text) {
+                            let (bg, fg) = match tag {
+                                '+' => (c(col::DIFF_ADDED_BG), c(col::TEXT)),
+                                '-' => (c(col::DIFF_REMOVED_BG), c(col::TEXT)),
+                                '@' => (Color32::TRANSPARENT, c(col::ACCENT)),
+                                _ => (Color32::TRANSPARENT, c(col::DIM)),
+                            };
+                            Frame::new().fill(bg).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(line).monospace().size(12.0).color(fg));
+                            });
+                        }
+                    }
+                    _ => {
+                        ui.label(RichText::new("Loading…").color(c(col::DIM)));
+                    }
+                });
+            });
         });
+        // The selected commit's diff, fetched when the selection moves.
+        if diff.as_ref().is_none_or(|(i, _)| *i != *selected)
+            && let Some(e) = entries.get(*selected)
+            && self.git.history_wanted != Some(*selected)
+        {
+            self.git.history_wanted = Some(*selected);
+            let (sha, path, i) = (e.sha.clone(), path.clone(), *selected);
+            self.git.bg(move |r| {
+                let text = r.show(&sha, path.as_deref());
+                Msg::HistoryDiff(i, sha, text)
+            });
+        }
         if let Some(i) = open
             && let Some(e) = entries.get(i)
         {
@@ -775,16 +841,48 @@ impl CopaneApp {
             return true;
         }
         if delete {
-            self.git.bg(move |r| match r.delete_branch(&name, false) {
-                Ok(()) => Msg::Done { result: Ok(format!("Deleted {name}")) },
-                Err((error, unmerged)) => Msg::DeleteFailed { name, error, unmerged },
+            if current {
+                self.notify("The current branch can't be deleted", NoticeKind::Warn);
+                return false;
+            }
+            self.modal = Some(Modal::Confirm {
+                title: "Delete branch".into(),
+                body: format!("Delete branch {name}?"),
+                options: vec![("Delete (y)".into(), ConfirmAction::DeleteBranch(name)), ("Cancel (n)".into(), ConfirmAction::Cancel)],
             });
-        } else if create {
+            // The confirm replaces this dialog.
+            return true;
+        }
+        if self.buffers.has_dirty() {
+            let n = self.buffers.list().iter().filter(|b| b.maybe_dirty() && b.dirty()).count();
+            self.modal = Some(Modal::Confirm {
+                title: if create { "Create branch".into() } else { "Switch branch".into() },
+                body: format!("{n} file{} unsaved. Save before switching to {name}?", if n == 1 { " is" } else { "s are" }),
+                options: vec![
+                    ("Save all and switch (s)".into(), ConfirmAction::SwitchBranch(name.clone(), create, true)),
+                    ("Switch without saving (d)".into(), ConfirmAction::SwitchBranch(name, create, false)),
+                    ("Cancel (c)".into(), ConfirmAction::Cancel),
+                ],
+            });
+            return true;
+        }
+        self.switch_branch(name, create);
+        true
+    }
+
+    pub(super) fn switch_branch(&mut self, name: String, create: bool) {
+        if create {
             self.git.bg(move |r| Msg::Done { result: r.create_branch(&name).map(|_| format!("Created and switched to {name}")) });
         } else {
             self.git.bg(move |r| Msg::Done { result: r.switch_to(&name).map(|_| format!("Switched to {name}")) });
         }
-        true
+    }
+
+    pub(super) fn delete_branch(&mut self, name: String) {
+        self.git.bg(move |r| match r.delete_branch(&name, false) {
+            Ok(()) => Msg::Done { result: Ok(format!("Deleted {name}")) },
+            Err((error, unmerged)) => Msg::DeleteFailed { name, error, unmerged },
+        });
     }
 
     // ---- the source control panel ----
@@ -808,11 +906,29 @@ impl CopaneApp {
             return;
         }
         if !amend && !self.git.entries.iter().any(|e| e.staged) {
-            self.notify("Nothing staged: stage files or changes first", NoticeKind::Warn);
+            if self.git.entries.is_empty() {
+                self.notify("Nothing to commit", NoticeKind::Warn);
+                return;
+            }
+            self.modal = Some(Modal::Confirm {
+                title: "Commit".into(),
+                body: "Nothing staged. Stage all changes and commit?".into(),
+                options: vec![("Stage all and commit (y)".into(), ConfirmAction::StageAllCommit), ("Cancel (n)".into(), ConfirmAction::Cancel)],
+            });
             return;
         }
+        self.finish_commit(false);
+    }
+
+    /// Commit the message (staging everything first when asked).
+    pub(super) fn finish_commit(&mut self, stage_all: bool) {
+        let msg = self.git.panel.message.trim().to_string();
+        let amend = self.git.panel.amend;
         self.git.panel.busy = Some("Committing…".into());
         self.git.bg(move |r| {
+            if stage_all && let Err(e) = r.stage_all() {
+                return Msg::Committed(Err(e));
+            }
             let m = if msg.is_empty() { r.last_message() } else { msg };
             Msg::Committed(r.commit(&m, amend))
         });
@@ -876,12 +992,163 @@ impl CopaneApp {
         self.run_op("Pulling…", |r| r.pull().map(|_| "Pulled".into()));
     }
 
+    /// Shift+R / "discard all": every unstaged change, after asking.
+    pub(super) fn discard_all_ask(&mut self) {
+        let list: Vec<&StatusEntry> = self.git.entries.iter().filter(|e| e.unstaged && !e.conflict).collect();
+        if list.is_empty() {
+            return;
+        }
+        let fresh = list.iter().filter(|e| e.untracked).count();
+        let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+        let body = format!("Discard all changes in {}{}?", files(list.len()), if fresh > 0 { format!(" (deletes {fresh} new)") } else { String::new() });
+        self.modal = Some(Modal::Confirm { title: "Discard all changes".into(), body, options: vec![("Discard all (y)".into(), ConfirmAction::DiscardAll), ("Cancel (n)".into(), ConfirmAction::Cancel)] });
+    }
+
+    pub(super) fn discard_all(&mut self) {
+        let list: Vec<(PathBuf, bool)> = self.git.entries.iter().filter(|e| e.unstaged && !e.conflict).map(|e| (e.path.clone(), e.untracked)).collect();
+        let n = list.len();
+        self.run_op("Discarding…", move |r| {
+            for (p, untracked) in &list {
+                r.revert(p, *untracked)?;
+            }
+            Ok(format!("Discarded changes in {n} file{}", if n == 1 { "" } else { "s" }))
+        });
+    }
+
+    /// Discard one file's changes, after asking.
+    pub(super) fn discard_file_ask(&mut self, path: PathBuf, untracked: bool) {
+        let rel = path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().into_owned();
+        let body = format!("Discard all changes to {rel}?{}", if untracked { " This deletes the new file." } else { "" });
+        self.modal = Some(Modal::Confirm { title: "Discard changes".into(), body, options: vec![("Discard (d)".into(), ConfirmAction::DiscardFile(path, untracked)), ("Cancel (c)".into(), ConfirmAction::Cancel)] });
+    }
+
+    pub(super) fn discard_file(&mut self, path: PathBuf, untracked: bool) {
+        let rel = path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().into_owned();
+        self.run_op("Discarding…", move |r| r.revert(&path, untracked).map(|_| format!("Reverted {rel}")));
+    }
+
+    pub(super) fn toggle_stage(&mut self, path: PathBuf, staged: bool) {
+        if staged {
+            self.run_op("Unstaging…", move |r| r.unstage(&[path]).map(|_| String::new()));
+        } else {
+            self.run_op("Staging…", move |r| r.stage(&[path]).map(|_| String::new()));
+        }
+    }
+
+    pub(super) fn file_history(&mut self, path: PathBuf) {
+        let title = format!("History of {}", path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy());
+        self.git.bg(move |r| Msg::Log { title, entries: r.log(Some(&path), 300), path: Some(path) });
+    }
+
+    /// Right-click on a file in the panel.
+    fn scm_row_menu(&mut self, at: egui::Pos2, path: PathBuf, staged: bool, untracked: bool, conflict: bool) {
+        use super::tree_ops::{MenuAction, MenuItem};
+        let it = |label: &str, hint: &str, enabled: bool, action: MenuAction| MenuItem { label: label.into(), hint: hint.into(), enabled, action };
+        let items = vec![
+            it("Open File", "Enter", true, MenuAction::ScmOpen(path.clone())),
+            it(if staged { "Unstage" } else { "Stage" }, "Space", !conflict, MenuAction::ScmStage(path.clone(), staged)),
+            it("Discard Changes…", "r", !staged && !conflict, MenuAction::ScmDiscard(path.clone(), untracked)),
+            it("File History", "", true, MenuAction::ScmHistory(path)),
+            it("Review All Changes with AI", "v", true, MenuAction::Run("ai.reviewChanges")),
+        ];
+        self.modal = Some(Modal::Menu { at, items, selected: None });
+    }
+
+    /// The panel's rows in order: (path, staged side, untracked, conflict).
+    fn scm_rows(&self) -> Vec<(PathBuf, bool, bool, bool)> {
+        let e = &self.git.entries;
+        let mut rows: Vec<(PathBuf, bool, bool, bool)> = e.iter().filter(|e| e.conflict).map(|e| (e.path.clone(), false, e.untracked, true)).collect();
+        rows.extend(e.iter().filter(|e| e.staged).map(|e| (e.path.clone(), true, e.untracked, false)));
+        rows.extend(e.iter().filter(|e| e.unstaged).map(|e| (e.path.clone(), false, e.untracked, false)));
+        rows
+    }
+
+    /// Keys of the file list (copane's): ↑↓ / j k select, Space / s stage or unstage, a / A stage or
+    /// unstage all, r / R discard (all), Enter opens, c the message, m AI message, v AI review,
+    /// P push, U pull, b branches, g history, Esc the editor.
+    fn scm_keys(&mut self, ui: &mut egui::Ui) {
+        if self.focus != Focus::Scm || !self.git.panel.list_focus || self.modal.is_some() {
+            return;
+        }
+        let pressed = ui.input_mut(|i| {
+            let mut out = None;
+            for k in [Key::ArrowUp, Key::ArrowDown, Key::J, Key::K, Key::Space, Key::S, Key::A, Key::R, Key::Enter, Key::C, Key::M, Key::V, Key::P, Key::U, Key::B, Key::G, Key::Escape, Key::Tab] {
+                for m in [Modifiers::NONE, Modifiers::SHIFT] {
+                    if out.is_none() && i.consume_key(m, k) {
+                        out = Some((k, m.shift));
+                    }
+                }
+            }
+            out
+        });
+        let Some((key, shift)) = pressed else { return };
+        let rows = self.scm_rows();
+        let cur = self.git.panel.selected.as_ref().and_then(|(p, st)| rows.iter().position(|r| &r.0 == p && r.1 == *st));
+        let row = cur.and_then(|i| rows.get(i).cloned());
+        let select = |a: &mut Self, i: usize| {
+            if let Some((p, st, u, _)) = rows.get(i).cloned() {
+                a.panel_select(p, st, u);
+            }
+        };
+        match (key, shift) {
+            (Key::ArrowDown | Key::J, false) if !rows.is_empty() => select(self, cur.map_or(0, |i| (i + 1).min(rows.len() - 1))),
+            (Key::ArrowUp | Key::K, false) if !rows.is_empty() => select(self, cur.map_or(0, |i| i.saturating_sub(1))),
+            (Key::Space | Key::S, false) => {
+                if let Some((p, st, _, conflict)) = row
+                    && !conflict
+                {
+                    self.toggle_stage(p, st);
+                }
+            }
+            (Key::A, false) => self.run_op("Staging…", |r| r.stage_all().map(|_| "Staged all changes".into())),
+            (Key::A, true) => self.run_op("Unstaging…", |r| r.unstage_all().map(|_| "Unstaged all changes".into())),
+            (Key::R, false) => {
+                if let Some((p, false, u, false)) = row {
+                    self.discard_file_ask(p, u);
+                }
+            }
+            (Key::R, true) => self.discard_all_ask(),
+            (Key::Enter, false) => {
+                if let Some((p, ..)) = row {
+                    self.open_file(&p);
+                }
+            }
+            (Key::C | Key::Tab, false) => {
+                self.git.panel.list_focus = false;
+                self.git.panel.focus_message = true;
+            }
+            (Key::M, false) => self.ai_commit_message(),
+            (Key::V, false) => self.review_changes(),
+            (Key::P, true) => self.git_push(),
+            (Key::U, true) => self.git_pull(),
+            (Key::B, false) => {
+                let ctx = self.ctx.clone();
+                self.run("git.branches", &ctx);
+            }
+            (Key::G, false) => {
+                let ctx = self.ctx.clone();
+                self.run("git.history", &ctx);
+            }
+            (Key::Escape, false) => self.focus = Focus::Editor,
+            _ => {}
+        }
+    }
+
     pub(super) fn scm_panel(&mut self, ui: &mut egui::Ui) {
         let Some(repo_top) = self.git.repo.as_ref().map(|r| r.top.clone()) else { return };
         let mut action: Action = None;
+        self.scm_keys(ui);
         Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
             // Commit message.
             let msg_id = egui::Id::unique("duet-commit-message");
+            // In the message: Esc and Tab go to the file list.
+            if ui.memory(|m| m.has_focus(msg_id))
+                && self.modal.is_none()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::NONE, Key::Tab))
+            {
+                self.git.panel.list_focus = true;
+                ui.memory_mut(|m| m.surrender_focus(msg_id));
+            }
             let r = ui.add(
                 egui::TextEdit::multiline(&mut self.git.panel.message)
                     .id(msg_id)
@@ -894,11 +1161,12 @@ impl CopaneApp {
             }
             if r.gained_focus() || r.clicked() {
                 self.focus = Focus::Scm;
+                self.git.panel.list_focus = false;
             }
             if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
                 action = Some(Box::new(|a: &mut Self| a.commit()));
             }
-            if self.focus != Focus::Scm && r.has_focus() {
+            if (self.focus != Focus::Scm || self.git.panel.list_focus) && r.has_focus() {
                 r.surrender_focus();
             }
             ui.add_space(2.0);
@@ -959,6 +1227,9 @@ impl CopaneApp {
                             if title == "Staged changes" && style::icon_button(ui, style::icon::REMOVE, "Unstage all", false).clicked() {
                                 action = Some(Box::new(|a: &mut Self| a.run_op("Unstaging…", |r| r.unstage_all().map(|_| String::new()))));
                             }
+                            if title == "Changes" && style::icon_button(ui, style::icon::DISCARD, "Discard all (Shift+R)", false).clicked() {
+                                action = Some(Box::new(|a: &mut Self| a.discard_all_ask()));
+                            }
                             if title == "Changes" && style::icon_button(ui, style::icon::ADD, "Stage all", false).clicked() {
                                 action = Some(Box::new(|a: &mut Self| a.run_op("Staging…", |r| r.stage_all().map(|_| String::new()))));
                             }
@@ -1013,21 +1284,25 @@ impl CopaneApp {
                             }
                             let p3 = path.clone();
                             if !e.conflict && btn(ui, 38.0, style::icon::DISCARD, "Discard changes") {
-                                action = Some(Box::new(move |a: &mut Self| {
-                                    if a.git.panel.confirm_discard.as_ref() == Some(&p3) {
-                                        a.git.panel.confirm_discard = None;
-                                        let rel = p3.strip_prefix(&a.root).unwrap_or(&p3).to_string_lossy().into_owned();
-                                        a.run_op("Discarding…", move |r| r.revert(&p3, untracked).map(|_| format!("Reverted {rel}")));
-                                    } else {
-                                        a.git.panel.confirm_discard = Some(p3.clone());
-                                        a.notify(if untracked { "Click discard again to delete this new file" } else { "Click discard again to throw away all changes to this file" }, NoticeKind::Warn);
-                                    }
-                                }));
+                                action = Some(Box::new(move |a: &mut Self| a.discard_file_ask(p3, untracked)));
                             }
                         }
                         if resp.clicked() {
                             let p = e.path.clone();
-                            action = Some(Box::new(move |a: &mut Self| a.panel_select(p, side_staged, untracked)));
+                            action = Some(Box::new(move |a: &mut Self| {
+                                a.panel_select(p, side_staged, untracked);
+                                a.focus = Focus::Scm;
+                                a.git.panel.list_focus = true;
+                            }));
+                        }
+                        if resp.secondary_clicked()
+                            && let Some(at) = resp.interact_pointer_pos()
+                        {
+                            let (p, conflict) = (e.path.clone(), e.conflict);
+                            action = Some(Box::new(move |a: &mut Self| {
+                                a.panel_select(p.clone(), side_staged, untracked);
+                                a.scm_row_menu(at, p, side_staged, untracked, conflict);
+                            }));
                         }
                         if resp.double_clicked() {
                             let p = e.path.clone();
