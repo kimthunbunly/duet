@@ -805,6 +805,9 @@ impl CopaneApp {
         let pointer = ui.ctx().pointer_latest_pos();
         let mut drop_dir: Option<PathBuf> = None;
         let area = ui.available_rect_before_wrap();
+        // Below the rows: the project root (right-click menu, drop target). Registered before
+        // the rows so they sit on top of it and get their own clicks.
+        let rest = ui.interact(area, ui.scope_id().with("tree-empty"), Sense::click());
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
             for i in range {
                 let r = &rows[i];
@@ -874,8 +877,6 @@ impl CopaneApp {
                 }
             }
         });
-        // Below the rows: the project root (right-click menu, drop target).
-        let rest = ui.interact(area, ui.scope_id().with("tree-empty"), Sense::click());
         if rest.secondary_clicked() && menu.is_none() {
             menu = Some((None, rest.interact_pointer_pos().unwrap_or(area.center())));
         }
