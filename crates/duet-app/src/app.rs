@@ -8,6 +8,7 @@ mod git;
 mod lsp;
 mod review;
 mod projects;
+mod tree_ops;
 mod workspace;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
@@ -73,6 +74,8 @@ enum ConfirmAction {
     /// Save even though the file changed on disk / loses control characters.
     ForceSave(BufferId),
     CompareDisk(BufferId),
+    Delete(PathBuf),
+    Move(PathBuf, PathBuf),
     Leave(Leave),
     Cancel,
     Publish(String),
@@ -94,6 +97,10 @@ enum Modal {
     Actions { path: PathBuf, actions: Vec<duet_lsp::CodeAction>, selected: usize },
     Rename { text: String, path: PathBuf, at: duet_lsp::Position },
     Help,
+    /// A right-click menu.
+    Menu { at: egui::Pos2, items: Vec<tree_ops::MenuItem>, selected: Option<usize> },
+    /// One line of text (new file, rename); an error keeps it open.
+    Prompt { title: String, label: String, text: String, action: tree_ops::PromptAction, error: Option<String>, fresh: bool },
     /// A popup of plain text (the resource breakdown).
     Info { text: String },
 }
@@ -152,6 +159,8 @@ pub struct CopaneApp {
     pub closed: bool,
     /// The welcome page over the editor opens its folder in a new project tab.
     recent_new_tab: bool,
+    /// A tree row being dragged (to move it into a folder).
+    tree_drag: Option<PathBuf>,
 }
 
 impl CopaneApp {
@@ -181,6 +190,7 @@ impl CopaneApp {
             project_req: None,
             closed: false,
             recent_new_tab: false,
+            tree_drag: None,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -554,6 +564,8 @@ impl CopaneApp {
                     Err(e) => self.notify(format!("Save failed: {e}"), NoticeKind::Error),
                 }
             }
+            ConfirmAction::Delete(p) => self.do_delete(&p),
+            ConfirmAction::Move(from, to) => self.do_move(&from, &to),
             ConfirmAction::CompareDisk(id) => {
                 self.buffers.activate(id);
                 self.compare_disk();
@@ -649,12 +661,43 @@ impl CopaneApp {
     fn tree_keys(&mut self, events: &[Event]) {
         for ev in events {
             let Event::Key { key, pressed: true, modifiers, .. } = ev else { continue };
-            if *modifiers != Modifiers::NONE {
-                continue;
-            }
             let sel = self.tree.selected.clone();
             let row = sel.as_ref().and_then(|p| self.tree.rows().iter().find(|r| &r.entry.path == p).cloned());
+            // Shift+Alt+R, as in VS Code's explorer: show the selected row in the file manager.
+            if *key == Key::R && modifiers.alt && modifiers.shift && !modifiers.command {
+                reveal_in_os(row.as_ref().map_or(&self.root, |r| &r.entry.path));
+                continue;
+            }
+            // Cmd+Backspace deletes on a Mac (its Delete key is Backspace), as in Finder.
+            if *key == Key::Backspace && modifiers.mac_cmd && !modifiers.shift && !modifiers.alt {
+                if let Some(r) = &row {
+                    self.tree_delete(r.entry.path.clone());
+                }
+                continue;
+            }
+            if modifiers.ctrl || modifiers.command || modifiers.alt {
+                continue;
+            }
+            let row_path = row.as_ref().map(|r| r.entry.path.clone());
             match key {
+                Key::A => {
+                    self.tree_new(row_path, modifiers.shift);
+                    return;
+                }
+                _ if modifiers.shift => {}
+                Key::R | Key::F2 => {
+                    if let Some(p) = row_path {
+                        self.tree_rename(p);
+                    }
+                    return;
+                }
+                Key::Delete => {
+                    if let Some(p) = row_path {
+                        self.tree_delete(p);
+                    }
+                    return;
+                }
+                Key::Escape => self.focus = Focus::Editor,
                 Key::ArrowUp => {
                     self.tree.move_selection(-1);
                 }
@@ -682,10 +725,7 @@ impl CopaneApp {
                                 self.tree.toggle(&r.entry.path);
                             }
                         } else if *key != Key::ArrowRight {
-                            self.open_file(&r.entry.path);
-                            if *key == Key::Space {
-                                self.focus = Focus::Tree;
-                            }
+                            self.open_row(&r.entry.path, *key == Key::Enter);
                         }
                     }
                 }
@@ -753,11 +793,28 @@ impl CopaneApp {
         let rows = self.tree.rows().to_vec();
         let editing = self.rv.turns.editing();
         let mut clicked: Option<(usize, bool)> = None;
+        let mut menu: Option<(Option<PathBuf>, egui::Pos2)> = None;
+        // Drag and drop: the folder a drop at the pointer would go into.
+        let dragging = self.tree_drag.clone();
+        let pointer = ui.ctx().pointer_latest_pos();
+        let mut drop_dir: Option<PathBuf> = None;
+        let area = ui.available_rect_before_wrap();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
             for i in range {
                 let r = &rows[i];
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
                 let is_sel = selected.as_ref() == Some(&r.entry.path);
+                if resp.drag_started() {
+                    self.tree_drag = Some(r.entry.path.clone());
+                }
+                if let (Some(from), Some(pt)) = (&dragging, pointer)
+                    && rect.contains(pt)
+                {
+                    let dir = if r.entry.is_dir { r.entry.path.clone() } else { r.entry.path.parent().map_or(self.root.clone(), Path::to_path_buf) };
+                    if dir != *from && !dir.starts_with(from) && Some(dir.as_path()) != from.parent() {
+                        drop_dir = Some(dir);
+                    }
+                }
                 let is_open = self.buffers.active().is_some_and(|b| b.path == r.entry.path);
                 if is_sel {
                     ui.painter().rect_filled(rect, 0.0, if focused { c(col::SELECTION_BG) } else { c(col::TAB_ACTIVE_BG) });
@@ -797,24 +854,80 @@ impl CopaneApp {
                     let label = if r.entry.is_dir { "•".to_string() } else { m.to_string() };
                     ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, label, FontId::monospace(12.0), git::mark_color(m));
                 }
+                if drop_dir.as_ref().is_some_and(|d| *d == r.entry.path || (!r.entry.is_dir && r.entry.path.parent() == Some(d.as_path()))) {
+                    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, c(col::ACCENT)), egui::StrokeKind::Inside);
+                }
                 if resp.clicked() {
                     clicked = Some((i, false));
                 }
                 if resp.double_clicked() {
                     clicked = Some((i, true));
                 }
+                if resp.secondary_clicked() {
+                    menu = Some((Some(r.entry.path.clone()), resp.interact_pointer_pos().unwrap_or(rect.left_bottom())));
+                }
             }
         });
-        if let Some((i, _double)) = clicked {
-            let r = &rows[i];
-            self.focus = Focus::Tree;
-            self.tree.select(Some(r.entry.path.clone()));
-            if r.entry.is_dir {
-                self.tree.toggle(&r.entry.path);
-            } else {
-                self.open_file(&r.entry.path);
+        // Below the rows: the project root (right-click menu, drop target).
+        let rest = ui.interact(area, ui.scope_id().with("tree-empty"), Sense::click());
+        if rest.secondary_clicked() && menu.is_none() {
+            menu = Some((None, rest.interact_pointer_pos().unwrap_or(area.center())));
+        }
+        if let (Some(from), Some(pt)) = (&dragging, pointer)
+            && drop_dir.is_none()
+            && area.contains(pt)
+        {
+            let over_row = self.tree_drag_over_row(&rows, area, pt, row_h);
+            if !over_row && from.parent() != Some(self.root.as_path()) {
+                drop_dir = Some(self.root.clone());
             }
         }
+        if dragging.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            let from = self.tree_drag.take();
+            if let (Some(from), Some(dir)) = (from, drop_dir) {
+                self.tree_move(from, dir);
+            }
+        } else if dragging.is_some() {
+            ui.ctx().set_cursor_icon(if drop_dir.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NoDrop });
+        }
+        if let Some((row, at)) = menu {
+            self.focus = Focus::Tree;
+            if let Some(p) = &row {
+                self.tree.select(Some(p.clone()));
+            }
+            self.open_tree_menu(row, at);
+        }
+        if let Some((i, double)) = clicked {
+            let r = rows[i].clone();
+            self.tree.select(Some(r.entry.path.clone()));
+            if r.entry.is_dir {
+                self.focus = Focus::Tree;
+                self.tree.toggle(&r.entry.path);
+            } else if double {
+                // A double-click moves to the editor.
+                self.focus = Focus::Editor;
+            } else {
+                // A click opens the file and keeps focus here (the keys still work on the tree).
+                self.open_row(&r.entry.path, false);
+            }
+        }
+    }
+
+    /// Whether the pointer is over a row (rather than the empty space below them).
+    fn tree_drag_over_row(&self, rows: &[duet_core::tree::TreeRow], area: egui::Rect, pt: egui::Pos2, row_h: f32) -> bool {
+        // The rows start at the top of the area; scrolled lists fill it.
+        let shown = (rows.len() as f32 * row_h).min(area.height());
+        pt.y < area.top() + shown
+    }
+
+    /// Open a tree row's file: one with unreviewed AI changes that isn't open yet goes straight
+    /// to its first change. Focus goes to the editor or stays in the tree.
+    fn open_row(&mut self, path: &Path, focus_editor: bool) {
+        let fresh_review = self.rv.review.has(path) && self.buffers.by_path(path).is_none();
+        if !(fresh_review && self.open_at_first_ai_change(path, false)) {
+            self.open_file(path);
+        }
+        self.focus = if focus_editor { Focus::Editor } else { Focus::Tree };
     }
 
     fn editor_area(&mut self, ui: &mut egui::Ui, events: &[Event]) {
@@ -929,6 +1042,16 @@ impl CopaneApp {
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context) {
+        if let Some(Modal::Menu { at, items, selected }) = &mut self.modal {
+            let (close, chosen) = Self::menu_ui(ctx, *at, items, selected);
+            if close {
+                self.modal = None;
+            }
+            if let Some(a) = chosen {
+                self.run_menu(a, ctx);
+            }
+            return;
+        }
         let Some(mut modal) = self.modal.take() else { return };
         let mut close = false;
         let mut run_cmd: Option<String> = None;
@@ -1056,6 +1179,16 @@ impl CopaneApp {
                     }
                     Modal::Actions { path, actions, selected } => {
                         if self.actions_ui(ui, path, actions, selected, up, down, enter) {
+                            close = true;
+                        }
+                    }
+                    Modal::Menu { .. } => {}
+                    Modal::Prompt { title, label, text, action, error, fresh } => {
+                        if *fresh {
+                            // The key that opened it (a, r) is not part of the name.
+                            ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
+                        }
+                        if self.prompt_ui(ui, title, label, text, action, error, fresh, enter) {
                             close = true;
                         }
                     }

@@ -328,6 +328,31 @@ impl BufferStore {
         self.use_disk(id);
     }
 
+    /// A file or folder was renamed or moved: its open tabs follow.
+    pub fn rename_path(&mut self, old: &Path, new: &Path) {
+        for b in self.buffers.iter_mut().filter(|b| b.path.starts_with(old)) {
+            let Ok(rest) = b.path.strip_prefix(old) else { continue };
+            let abs = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+            b.rel_path = abs.strip_prefix(&self.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| abs.display().to_string());
+            b.name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            b.path = abs;
+        }
+    }
+
+    /// A file or folder was deleted: clean tabs inside it close, unsaved ones are flagged.
+    pub fn path_deleted(&mut self, path: &Path) {
+        let hit: Vec<(BufferId, bool)> = self.buffers.iter().filter(|b| b.path.starts_with(path)).map(|b| (b.id, b.dirty())).collect();
+        for (id, dirty) in hit {
+            if dirty {
+                if let Some(b) = self.by_id_mut(id) {
+                    b.deleted = true;
+                }
+            } else {
+                self.close(id);
+            }
+        }
+    }
+
     /// Paths of open tabs, for restoring a session.
     pub fn paths(&self) -> Vec<PathBuf> {
         self.buffers.iter().map(|b| b.path.clone()).collect()

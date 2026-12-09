@@ -149,11 +149,12 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
 1. ✅ Saving: refuse to overwrite a file changed on disk (Overwrite / Compare / Cancel), control
    character prompt, save-all and save-before-AI skip conflicted buffers, "Saved" notices,
    the conflict keeps the new disk text and the merge base (as copane's markConflict).
-2. File tree operations: new file / folder (`a`, `A`, `/` makes folders), rename (`r`, F2),
-   delete (Del, confirm), drag-move, Esc, Shift+Alt+R; single click keeps tree focus,
-   double-click focuses the editor; opening jumps to the first AI change.
-3. Context menus: tree (new, rename, delete, reveal, copy path / relative path, send to AI,
-   review / accept AI changes, open preview) and editor (definition, references, quick fix,
+2. ✅ File tree operations: new file / folder (`a`, `A`, `/` makes folders), rename (`r`, F2),
+   delete (Del, Cmd+Backspace on a Mac, confirm), drag-move (confirm), Esc, Shift+Alt+R;
+   single click keeps tree focus, double-click focuses the editor; opening jumps to the first
+   AI change. Tree right-click menu as copane (editor menu still to do). Not yet checked by
+   hand in the GUI.
+3. Context menus: tree ✅ (all but Open Preview, which waits for the Markdown preview) and editor (definition, references, quick fix,
    cut / copy / paste / select all, send to AI, explain, fix bugs, write tests, preview).
 4. Formatter chain: `editor.formatter` auto | prettier | bun | lsp, with copane's notices; the
    same chain on save.

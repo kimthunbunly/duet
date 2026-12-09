@@ -7,6 +7,7 @@ pub mod config;
 pub mod conflicts;
 pub mod diff;
 pub mod fileio;
+pub mod fileops;
 pub mod files;
 pub mod fuzzy;
 pub mod git;

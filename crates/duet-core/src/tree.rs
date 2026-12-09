@@ -136,14 +136,30 @@ impl TreeModel {
 
     /// Read the root and every open folder again.
     pub fn refresh_all(&mut self) {
-        let dirs: Vec<PathBuf> =
-            self.children.keys().filter(|d| **d == self.root || self.expanded.contains(*d)).cloned().collect();
+        // Every open folder (loaded or not), and the root.
+        let mut dirs: Vec<PathBuf> = self.expanded.iter().filter(|d| d.is_dir()).cloned().collect();
+        if !dirs.contains(&self.root) {
+            dirs.push(self.root.clone());
+        }
         self.children.retain(|k, _| dirs.contains(k));
         for d in dirs {
             let l = list_dir(&d, &mut self.matcher, self.show_ignored);
             self.children.insert(d, l);
         }
         self.changed(true);
+    }
+
+    /// A path was renamed or moved: expanded folders under it follow, then the tree re-reads.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let moved: Vec<PathBuf> = self.expanded.iter().filter(|p| p.starts_with(from)).cloned().collect();
+        for p in moved {
+            self.expanded.remove(&p);
+            if let Ok(rest) = p.strip_prefix(from) {
+                self.expanded.insert(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) });
+            }
+        }
+        self.children.retain(|k, _| !k.starts_with(from));
+        self.refresh_all();
     }
 
     pub fn select(&mut self, path: Option<PathBuf>) {

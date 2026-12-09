@@ -294,6 +294,11 @@ impl AiPane {
         out
     }
 
+    /// An agent is running (something to send context to).
+    pub fn has_agent(&self) -> bool {
+        self.sessions.iter().any(|s| s.is_agent() && s.term.as_ref().is_some_and(|t| t.exited().is_none()))
+    }
+
     /// The strongest call for attention among the tabs: waiting beats finished.
     pub fn attention(&self) -> Option<StretchEnd> {
         let mut best = None;

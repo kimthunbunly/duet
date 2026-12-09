@@ -348,6 +348,18 @@ impl CopaneApp {
         self.notify("No AI changes to review", NoticeKind::Info);
     }
 
+    /// Open a file at its first unreviewed AI change (`peek`: with the change's diff shown).
+    pub(super) fn open_at_first_ai_change(&mut self, path: &Path, peek: bool) -> bool {
+        let Some(text) = text_now(self, path) else { return false };
+        let Some(h) = self.rv.review.changes(path, &text).first().cloned() else { return false };
+        self.open_file(path);
+        self.move_to_hunk(&h);
+        if !peek {
+            self.rv.peek = None;
+        }
+        true
+    }
+
     fn move_to_hunk(&mut self, h: &Hunk) {
         let Some(b) = self.buffers.active_mut() else { return };
         let row = h.new_start.min(b.text.len_lines().saturating_sub(1));
