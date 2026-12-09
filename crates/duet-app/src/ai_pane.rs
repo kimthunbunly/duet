@@ -16,6 +16,8 @@ use duet_term::input::{Mods, TermKey, encode, sgr_wheel, wheel_as_arrows};
 use duet_term::{SpawnOptions, Terminal, palette};
 use egui::{Align2, Color32, Event, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -95,6 +97,8 @@ pub struct AiPane {
     ctx: egui::Context,
     /// Enter to press in a tab shortly (after a paste, so the CLI has taken it).
     pending_submit: Option<(u64, Instant)>,
+    /// Keeps watching the agents while the window draws no frames.
+    sentinel: Sentinel,
 }
 
 fn now_ms() -> u64 {
@@ -103,7 +107,8 @@ fn now_ms() -> u64 {
 
 impl AiPane {
     pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx, pending_submit: None }
+        let config_notify = config.notify;
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx) }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -328,6 +333,7 @@ impl AiPane {
             }
         }
         let now = now_ms();
+        self.sentinel.frame(&self.sessions);
         for (i, s) in self.sessions.iter_mut().enumerate() {
             let Some(t) = &s.term else { continue };
             if let Some(text) = t.take_clipboard() {
@@ -367,7 +373,10 @@ impl AiPane {
                         StretchEnd::Waiting => format!("{} is waiting for your answer", s.name),
                         _ => format!("{} finished", s.name),
                     };
+                    // Not twice: the watcher thread already sent it while the window drew nothing.
+                    let sent = self.sentinel.already_sent(s.id, t.last_output_ms());
                     if (self.config.notify == NotifyMode::Desktop || !window_focused)
+                        && !sent
                         && let Some(cmd) = ai::notify_command("Duet", &msg)
                     {
                         let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn();
@@ -962,6 +971,95 @@ impl AiPane {
         self.menu_open = true;
         self.menu_sel = 0;
         self.services = Some(ai::services_for(&self.root, &self.config.services));
+    }
+}
+
+/// Watches the agents on a thread, so "finished" / "waiting" still reaches you while the window
+/// draws no frames: macOS gives a minimized or hidden window none, and the pane's own watch only
+/// runs in a frame. It sends the system notification only then; drawing resumes, the pane shows
+/// the notice and doesn't send the notification again.
+struct Sentinel {
+    shared: Arc<SentinelShared>,
+    ids: Vec<u64>,
+}
+
+struct SentinelShared {
+    stop: AtomicBool,
+    /// When the pane last ran (ms since the epoch).
+    last_frame: AtomicU64,
+    agents: Mutex<Vec<(u64, String, duet_term::WatchHandle)>>,
+    /// Stretches already announced: session id -> the output time they ended at.
+    sent: Mutex<HashMap<u64, u64>>,
+}
+
+/// The pane stopped running for this long: the window draws no frames.
+const STALLED_MS: u64 = 1200;
+
+impl Sentinel {
+    fn start(mode: NotifyMode, ctx: egui::Context) -> Self {
+        let shared = Arc::new(SentinelShared {
+            stop: AtomicBool::new(false),
+            last_frame: AtomicU64::new(now_ms()),
+            agents: Mutex::new(vec![]),
+            sent: Mutex::new(HashMap::new()),
+        });
+        if mode != NotifyMode::Off {
+            let sh = shared.clone();
+            let _ = std::thread::Builder::new().name("duet-agent-watch".into()).spawn(move || Self::run(&sh, &ctx));
+        }
+        Self { shared, ids: vec![] }
+    }
+
+    fn run(sh: &SentinelShared, ctx: &egui::Context) {
+        let mut watches: HashMap<u64, AgentWatch> = HashMap::new();
+        while !sh.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = now_ms();
+            let stalled = now.saturating_sub(sh.last_frame.load(Ordering::Relaxed)) > STALLED_MS;
+            let agents = sh.agents.lock().unwrap().clone();
+            watches.retain(|id, _| agents.iter().any(|a| a.0 == *id));
+            for (id, name, h) in &agents {
+                if h.exited() {
+                    continue;
+                }
+                // new(), not default(): a fresh watch has nothing to report yet.
+                #[allow(clippy::unwrap_or_default)]
+                let w = watches.entry(*id).or_insert_with(AgentWatch::new);
+                let last = h.last_output_ms();
+                w.output_at(last);
+                let Some(end) = w.tick(now, || h.screen_text()) else { continue };
+                if end == StretchEnd::Idle || !stalled {
+                    continue;
+                }
+                let msg = if end == StretchEnd::Waiting { format!("{name} is waiting for your answer") } else { format!("{name} finished") };
+                if let Some(cmd) = ai::notify_command("Duet", &msg) {
+                    let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn();
+                }
+                sh.sent.lock().unwrap().insert(*id, last);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Every frame: the pane runs, and these are its agents.
+    fn frame(&mut self, sessions: &[Session]) {
+        self.shared.last_frame.store(now_ms(), Ordering::Relaxed);
+        let ids: Vec<u64> = sessions.iter().filter(|s| s.is_agent() && s.term.is_some()).map(|s| s.id).collect();
+        if ids != self.ids {
+            let list = sessions.iter().filter(|s| s.is_agent()).filter_map(|s| s.term.as_ref().map(|t| (s.id, s.name.clone(), t.watch_handle()))).collect();
+            *self.shared.agents.lock().unwrap() = list;
+            self.ids = ids;
+        }
+    }
+
+    fn already_sent(&self, id: u64, last_output: u64) -> bool {
+        self.shared.sent.lock().unwrap().get(&id) == Some(&last_output)
+    }
+}
+
+impl Drop for Sentinel {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
     }
 }
 

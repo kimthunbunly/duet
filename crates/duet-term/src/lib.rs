@@ -250,6 +250,11 @@ impl Terminal {
         out
     }
 
+    /// A handle another thread can watch the terminal with (output time and screen text).
+    pub fn watch_handle(&self) -> WatchHandle {
+        WatchHandle { term: self.term.clone(), shared: self.shared.clone() }
+    }
+
     /// One screen row's text (`row` counted from the top of what is shown).
     pub fn screen_row_text(&self, row: usize) -> String {
         let term = self.term.lock();
@@ -287,6 +292,32 @@ impl Drop for Terminal {
     }
 }
 
+/// Read-only view of a terminal for a watcher thread: works while the UI draws no frames (a
+/// minimized or hidden window).
+#[derive(Clone)]
+pub struct WatchHandle {
+    term: Arc<FairMutex<Term<Listener>>>,
+    shared: Arc<Shared>,
+}
+
+impl WatchHandle {
+    pub fn last_output_ms(&self) -> u64 {
+        self.shared.last_output.load(Ordering::Relaxed)
+    }
+
+    pub fn exited(&self) -> bool {
+        self.shared.exit.lock().unwrap().is_some()
+    }
+
+    /// The text of the rows on screen, joined with spaces (what a question prompt looks like).
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let rows = term.screen_lines();
+        let off = term.grid().display_offset() as i32;
+        (0..rows).map(|r| row_text(&term, Line(r as i32 - off))).collect::<Vec<_>>().join(" ")
+    }
+}
+
 fn row_text(term: &Term<Listener>, line: Line) -> String {
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
@@ -310,6 +341,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)] // only the Unix tests run a program
     fn wait(t: &Terminal, cond: impl Fn(&Terminal) -> bool) -> bool {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
