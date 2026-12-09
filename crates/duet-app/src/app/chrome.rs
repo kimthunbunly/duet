@@ -306,6 +306,13 @@ impl CopaneApp {
                     info = Some(super::workspace::describe_usage(&u));
                 }
                 let Some(b) = self.buffers.active() else { return };
+                // Pictures and previews have no caret or encoding.
+                if b.kind != duet_core::buffers::BufKind::Text {
+                    if let Some(i) = self.image_info() {
+                        ui.label(small(i, col::DIM));
+                    }
+                    return;
+                }
                 let servers = self.lsp_status();
                 if !servers.is_empty() {
                     ui.label(small(servers, col::GUTTER_FG)).on_hover_text("Language servers");

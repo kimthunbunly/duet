@@ -226,7 +226,7 @@ impl CopaneApp {
     /// Send open / changed / closed buffers to the servers.
     fn lsp_sync(&mut self) {
         let l = &mut self.lsp;
-        for b in self.buffers.list() {
+        for b in self.buffers.list().iter().filter(|b| b.kind == duet_core::buffers::BufKind::Text) {
             match l.synced.get(&b.id) {
                 None => {
                     l.mgr.open(&b.path, None, &b.text.text());

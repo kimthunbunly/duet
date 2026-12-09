@@ -3,7 +3,6 @@
 //! with bullets and checkboxes, quotes and alerts, highlighted code blocks, aligned tables, local
 //! images (GIFs play), footnotes. Links report clicks; the app opens them.
 // Wired into the app by a later change.
-#![allow(dead_code)]
 
 use crate::image_view::Picture;
 use crate::style::c;

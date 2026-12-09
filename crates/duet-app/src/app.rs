@@ -9,6 +9,7 @@ mod lsp;
 mod review;
 mod projects;
 mod tree_ops;
+mod preview;
 mod workspace;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
@@ -136,6 +137,7 @@ pub struct CopaneApp {
     /// The turns dialog asked once about files edited since: the next undo goes ahead.
     confirm_turn_undo: bool,
     ed: editing::EditorState,
+    pv: preview::Previews,
     git: git::GitState,
     /// Commands run from the palette, most recent first.
     recent_cmds: Vec<&'static str>,
@@ -176,6 +178,7 @@ impl CopaneApp {
             rv: review::ReviewState::new(&root),
             confirm_turn_undo: false,
             ed: editing::EditorState::new(ctx, wrap),
+            pv: preview::Previews::default(),
             git: git::GitState::new(&root, ctx),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&root, &config, ctx),
@@ -392,6 +395,8 @@ impl CopaneApp {
             | "edit.indent" | "edit.outdent" | "edit.indentLine" | "edit.deleteLine" | "edit.moveLineUp" | "edit.moveLineDown"
             | "edit.duplicateLineUp" | "edit.duplicateLineDown" | "edit.toggleComment" | "edit.addComment" | "edit.removeComment"
             | "edit.trimWhitespace" => self.run_edit(id, ctx),
+            "markdown.openPreview" => self.open_preview(),
+            "markdown.togglePreviewSide" => self.toggle_preview_side(),
             "app.help" => self.modal = Some(Modal::Help),
             "ai.newAgent" | "ai.run" => {
                 self.ai_visible = true;
@@ -754,6 +759,7 @@ impl CopaneApp {
         if self.tree.on_fs_changes(&paths) {
             self.forget_file_list();
         }
+        self.preview_fs_changes(&paths);
         self.git.refresh();
         self.record_turn_changes(&paths);
         let mut reloaded = vec![];
@@ -938,6 +944,10 @@ impl CopaneApp {
         self.tabs(ui);
         self.breadcrumbs(ui);
         let focused = self.focus == Focus::Editor && self.modal.is_none();
+        self.preview_gc();
+        if self.preview_area(ui, focused) {
+            return;
+        }
         if let Some(b) = self.buffers.active()
             && b.conflict
         {
@@ -979,9 +989,13 @@ impl CopaneApp {
         let reveal = std::mem::take(&mut self.rv.reveal);
         let wrap = self.ed.wrap;
         let def_click = self.buffers.active().is_some_and(|b| self.lsp.mgr.has_server(&b.path));
+        let side = self.side_preview(ui);
         let Some(b) = self.buffers.active_mut() else { return };
         let view = self.ed.views.entry(b.id).or_default();
-        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap, def_click }.show(ui, b, view, events);
+        let out = match side {
+            Some(r) => ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap, def_click }.show(ui, b, view, events)).inner,
+            None => EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap, def_click }.show(ui, b, view, events),
+        };
         self.caret_rect = out.caret;
         self.lsp_hover_dwell(out.hover, ui.ctx());
         if out.definition.is_some() {

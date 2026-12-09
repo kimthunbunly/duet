@@ -8,8 +8,39 @@ use std::time::SystemTime;
 
 pub type BufferId = u64;
 
+/// Images open as a picture instead of text (the formats the image view decodes).
+pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"];
+
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.contains(&e.to_lowercase().as_str()))
+}
+
+/// A preview tab's path: the Markdown file's path plus a suffix no real path can contain, so the
+/// watcher, language servers and git never mistake it for a file (as copane).
+const PREVIEW_SUFFIX: &str = "\0preview";
+
+pub fn preview_path(source: &Path) -> PathBuf {
+    let mut s = source.as_os_str().to_owned();
+    s.push(PREVIEW_SUFFIX);
+    PathBuf::from(s)
+}
+
+pub fn preview_source(path: &Path) -> Option<PathBuf> {
+    path.to_str().and_then(|s| s.strip_suffix(PREVIEW_SUFFIX)).map(PathBuf::from)
+}
+
+/// What a tab shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufKind {
+    Text,
+    Image,
+    /// The rendered view of a Markdown file.
+    Preview { source: PathBuf },
+}
+
 pub struct Buffer {
     pub id: BufferId,
+    pub kind: BufKind,
     pub path: PathBuf,
     pub rel_path: String,
     pub name: String,
@@ -106,11 +137,70 @@ impl BufferStore {
     }
 
     /// Opens a file (or switches to its tab). A missing file opens empty, created on save.
+    /// Open (or switch to) the rendered view of a Markdown file.
+    pub fn open_preview(&mut self, source: &Path) -> BufferId {
+        let abs = self.abs(source);
+        let path = preview_path(&abs);
+        if let Some(b) = self.buffers.iter().find(|b| b.path == path) {
+            self.active = Some(b.id);
+            return b.id;
+        }
+        let id = self.add_blank(path, BufKind::Preview { source: abs.clone() });
+        // Breadcrumbs show the source's folders.
+        let rel = abs.strip_prefix(&self.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| abs.display().to_string());
+        if let Some(b) = self.by_id_mut(id) {
+            b.name = format!("Preview {}", abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            b.rel_path = rel;
+        }
+        id
+    }
+
+    /// A tab without text: an image or a preview.
+    fn add_blank(&mut self, path: PathBuf, kind: BufKind) -> BufferId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let rel_path = path.strip_prefix(&self.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| path.display().to_string());
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let text = TextBuffer::new("");
+        let saved_version = text.version;
+        self.buffers.push(Buffer {
+            id,
+            kind,
+            path,
+            rel_path,
+            name,
+            text,
+            eol: Eol::Lf,
+            bom: false,
+            sanitized: false,
+            disk_text: String::new(),
+            disk_hash: hash_text(""),
+            disk_mtime: None,
+            conflict: false,
+            conflict_base: None,
+            deleted: false,
+            saved_version,
+            scroll: (0.0, 0.0),
+        });
+        self.active = Some(id);
+        id
+    }
+
     pub fn open(&mut self, path: &Path) -> Result<BufferId, FileError> {
+        if let Some(source) = preview_source(path) {
+            return Ok(self.open_preview(&source));
+        }
         let abs = self.abs(path);
         if let Some(b) = self.buffers.iter().find(|b| b.path == abs) {
             self.active = Some(b.id);
             return Ok(b.id);
+        }
+        if is_image_path(&abs) {
+            if !abs.exists() {
+                let rel = abs.strip_prefix(&self.root).map(|p| p.display().to_string()).unwrap_or_else(|_| abs.display().to_string());
+                return Err(FileError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{rel} not found"))));
+            }
+            return Ok(self.add_blank(abs, BufKind::Image));
         }
         let loaded = match load_file(&abs) {
             Ok(f) => f,
@@ -132,6 +222,7 @@ impl BufferStore {
         let saved_version = text.version;
         self.buffers.push(Buffer {
             id,
+            kind: BufKind::Text,
             path: abs,
             rel_path,
             name,
@@ -199,6 +290,9 @@ impl BufferStore {
     /// call) or the editor dropped control characters on load (`ControlChars`).
     pub fn save(&mut self, id: BufferId, force: bool) -> Result<(), FileError> {
         let b = self.by_id(id).ok_or_else(|| FileError::Io(std::io::Error::other("no such buffer")))?;
+        if b.kind != BufKind::Text {
+            return Ok(());
+        }
         if !force {
             if b.sanitized {
                 return Err(FileError::ControlChars(b.rel_path.clone()));
@@ -255,7 +349,7 @@ impl BufferStore {
     /// The file at `path` changed on disk (the watcher): reload a clean buffer (undoably), flag a
     /// dirty one as a conflict.
     pub fn handle_disk_change(&mut self, path: &Path) -> DiskChange {
-        let Some(b) = self.buffers.iter_mut().find(|b| b.path == path) else { return DiskChange::None };
+        let Some(b) = self.buffers.iter_mut().find(|b| b.path == path && b.kind == BufKind::Text) else { return DiskChange::None };
         let loaded = match load_file(path) {
             Ok(l) => l,
             Err(FileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -330,6 +424,18 @@ impl BufferStore {
 
     /// A file or folder was renamed or moved: its open tabs follow.
     pub fn rename_path(&mut self, old: &Path, new: &Path) {
+        // Previews follow their Markdown file.
+        for b in self.buffers.iter_mut() {
+            if let BufKind::Preview { source } = &b.kind
+                && let Ok(rest) = source.strip_prefix(old)
+            {
+                let src = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+                b.path = preview_path(&src);
+                b.name = format!("Preview {}", src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                b.rel_path = src.strip_prefix(&self.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| src.display().to_string());
+                b.kind = BufKind::Preview { source: src };
+            }
+        }
         for b in self.buffers.iter_mut().filter(|b| b.path.starts_with(old)) {
             let Ok(rest) = b.path.strip_prefix(old) else { continue };
             let abs = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
@@ -341,7 +447,12 @@ impl BufferStore {
 
     /// A file or folder was deleted: clean tabs inside it close, unsaved ones are flagged.
     pub fn path_deleted(&mut self, path: &Path) {
-        let hit: Vec<(BufferId, bool)> = self.buffers.iter().filter(|b| b.path.starts_with(path)).map(|b| (b.id, b.dirty())).collect();
+        let hit: Vec<(BufferId, bool)> = self
+            .buffers
+            .iter()
+            .filter(|b| b.path.starts_with(path) || matches!(&b.kind, BufKind::Preview { source } if source.starts_with(path)))
+            .map(|b| (b.id, b.dirty()))
+            .collect();
         for (id, dirty) in hit {
             if dirty {
                 if let Some(b) = self.by_id_mut(id) {
@@ -478,5 +589,26 @@ mod tests {
             s.save(a, true).unwrap();
             assert!(!s.by_id(a).unwrap().sanitized);
         }
+    }
+
+    #[test]
+    fn image_and_preview_tabs() {
+        let d = fixture(&[("README.md", "# Hi"), ("pic.png", "not really a png")]);
+        let mut s = BufferStore::new(d.path());
+        let img = s.open(&d.path().join("pic.png")).unwrap();
+        assert_eq!(s.by_id(img).unwrap().kind, BufKind::Image);
+        assert!(s.open(&d.path().join("gone.png")).is_err());
+        let p = s.open_preview(Path::new("README.md"));
+        assert_eq!(s.by_id(p).unwrap().name, "Preview README.md");
+        // Opening its path again switches to it; saving does nothing.
+        let path = s.by_id(p).unwrap().path.clone();
+        assert_eq!(s.open(&path).unwrap(), p);
+        s.save(p, false).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("README.md")).unwrap(), "# Hi");
+        // It follows a rename and closes with its file.
+        s.rename_path(&d.path().join("README.md"), &d.path().join("DOC.md"));
+        assert_eq!(s.by_id(p).unwrap().name, "Preview DOC.md");
+        s.path_deleted(&d.path().join("DOC.md"));
+        assert!(s.by_id(p).is_none());
     }
 }

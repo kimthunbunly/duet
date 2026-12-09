@@ -23,6 +23,7 @@ pub enum MenuAction {
     ReviewAi(PathBuf),
     AcceptAi(PathBuf),
     AcceptAiFolder(PathBuf),
+    OpenPreview(PathBuf),
     /// Run a command (the editor's menu).
     #[allow(dead_code)]
     Run(&'static str),
@@ -265,6 +266,10 @@ impl CopaneApp {
                     items.push(item("Review AI Changes", &keys, MenuAction::ReviewAi(p.clone())));
                     items.push(item("Accept AI Changes", "", MenuAction::AcceptAi(p.clone())));
                 }
+                if !is_dir && super::preview::is_markdown(p) {
+                    let keys = self.keymap.shortcut_for("markdown.openPreview").unwrap_or_default();
+                    items.push(item("Open Preview", &keys, MenuAction::OpenPreview(p.clone())));
+                }
                 if is_dir && self.rv.review.files().iter().any(|f| f.starts_with(p)) {
                     items.push(item("Accept AI Changes in Folder", "", MenuAction::AcceptAiFolder(p.clone())));
                 }
@@ -305,6 +310,10 @@ impl CopaneApp {
             MenuAction::AcceptAiFolder(p) => {
                 let n = self.rv.review.accept_under(&p);
                 self.notify(format!("Accepted the AI changes in {n} file{}", if n == 1 { "" } else { "s" }), NoticeKind::Info);
+            }
+            MenuAction::OpenPreview(p) => {
+                self.buffers.open_preview(&p);
+                self.focus = Focus::Editor;
             }
             MenuAction::Run(id) => self.run(id, ctx),
         }

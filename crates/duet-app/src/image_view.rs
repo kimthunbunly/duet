@@ -3,7 +3,6 @@
 //! WebPs) play at their own frame delays; Space pauses and resumes. [`Picture`] is shared with
 //! the Markdown preview for inline images.
 // Wired into the app by a later change.
-#![allow(dead_code)]
 
 use crate::style::c;
 use duet_core::theme::ui;
