@@ -77,6 +77,47 @@ fn package_service(dir: &Path, root: &Path) -> Option<Service> {
 
 /// `docker compose up` when there's a compose file, then each package's dev script (the root's
 /// first), a few folders deep, skipping ignored folders.
+/// A language server problem to hand the AI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub rel_path: String,
+    /// 1-based.
+    pub line: usize,
+    /// 1 error, 2 warning.
+    pub severity: u8,
+    pub message: String,
+    pub source: Option<String>,
+    pub code: Option<String>,
+}
+
+/// One line per problem, `@path#L12 error: message (source code)`, at most `limit` (copane's
+/// `formatProblemsForAgent`). Sorts errors first, then by path and line.
+pub fn format_problems_for_agent(problems: &mut [Problem], limit: usize) -> String {
+    problems.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.rel_path.cmp(&b.rel_path)).then(a.line.cmp(&b.line)));
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(limit)
+        .map(|p| {
+            let kind = if p.severity == 1 { "error" } else { "warning" };
+            let parts: Vec<&str> = [p.source.as_deref(), p.code.as_deref()].into_iter().flatten().filter(|s| !s.is_empty()).collect();
+            let code = if p.code.is_some() && !parts.is_empty() { format!(" ({})", parts.join(" ")) } else { String::new() };
+            format!("@{}#L{} {kind}: {}{code}", mention(&p.rel_path), p.line, p.message.lines().next().unwrap_or(""))
+        })
+        .collect();
+    if problems.len() > limit {
+        lines.push(format!("…and {} more.", problems.len() - limit));
+    }
+    lines.join("\n")
+}
+
+/// The words typed before the problem list (the list itself is pasted).
+pub fn fix_problems_prompt(n: usize) -> &'static str {
+    if n == 1 { "Fix this problem, keeping the changes minimal: " } else { "Fix these problems, keeping the changes minimal: " }
+}
+
+/// The words typed before the changes to review.
+pub const REVIEW_PROMPT: &str = "Review these changes for bugs, risky edits and missing tests. Don't change anything yet: ";
+
 pub fn detect_services(root: &Path) -> Vec<Service> {
     let mut out = vec![];
     if ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"].iter().any(|f| root.join(f).exists()) {
@@ -158,13 +199,18 @@ pub fn last_error(lines: &[String], cwd: &Path) -> Option<ServiceError> {
     Some(ServiceError { text: block.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"), location })
 }
 
-/// The prompt Ctrl+K E types into the agent for a terminal error.
-pub fn format_terminal_error(err: &ServiceError, root: &Path, tab: &str) -> String {
+/// What Ctrl+K E puts in the agent's prompt for a terminal error (copane's `sendTerminalError`):
+/// the words to type, and the error to paste. `run`: the dev server's command, for a server tab.
+pub fn format_terminal_error(err: &ServiceError, root: &Path, tab: &str, run: Option<&str>) -> (String, String) {
+    let what = match run {
+        Some(cmd) => format!("The {tab} dev server ({cmd})"),
+        None => format!("My terminal ({tab})"),
+    };
     let at = err.location.as_ref().map(|(p, line, _)| {
         let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.display().to_string());
-        format!(" at @{}#L{line}", mention(&rel))
+        format!(" @{}#L{line}", mention(&rel))
     });
-    format!("The {tab} terminal shows this error{}:\n```\n{}\n```\nFix it. ", at.unwrap_or_default(), err.text)
+    (format!("{what} shows this error. Find the cause and fix it.{} ", at.unwrap_or_default()), format!("\n\n{}\n", err.text))
 }
 
 // ---- attention: the agent finished, or waits for an answer ----
@@ -403,6 +449,34 @@ mod tests {
         assert_eq!(link_at("see https://x.dev/a. now", 8, cwd), Some(TerminalLink::Url("https://x.dev/a".into())));
         assert_eq!(link_at("src/b.ts(4,9): error", 2, cwd), Some(TerminalLink::File { path: "/p/src/b.ts".into(), line: 4, col: 9 }));
         assert_eq!(link_at("plain words", 3, cwd), None);
+    }
+
+    #[test]
+    fn problems_for_the_agent() {
+        let p = |rel: &str, line, severity, code: Option<&str>| Problem {
+            rel_path: rel.into(),
+            line,
+            severity,
+            message: "bad\nmore".into(),
+            source: Some("ts".into()),
+            code: code.map(Into::into),
+        };
+        let mut list = vec![p("b.ts", 3, 2, None), p("a.ts", 9, 1, Some("2304")), p("a.ts", 1, 2, None)];
+        assert_eq!(
+            format_problems_for_agent(&mut list, 2),
+            "@a.ts#L9 error: bad (ts 2304)\n@a.ts#L1 warning: bad\n…and 1 more."
+        );
+        assert_eq!(fix_problems_prompt(1), "Fix this problem, keeping the changes minimal: ");
+    }
+
+    #[test]
+    fn terminal_error_prompt() {
+        let err = ServiceError { text: "boom".into(), location: Some((PathBuf::from("/p/src/a.ts"), 4, 2)) };
+        let (typed, pasted) = format_terminal_error(&err, Path::new("/p"), "dev", Some("npm run dev"));
+        assert_eq!(typed, "The dev dev server (npm run dev) shows this error. Find the cause and fix it. @src/a.ts#L4 ");
+        assert_eq!(pasted, "\n\nboom\n");
+        let (typed, _) = format_terminal_error(&ServiceError { text: "x".into(), location: None }, Path::new("/p"), "terminal", None);
+        assert_eq!(typed, "My terminal (terminal) shows this error. Find the cause and fix it. ");
     }
 
     #[test]

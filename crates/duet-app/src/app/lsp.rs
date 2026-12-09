@@ -357,10 +357,18 @@ impl CopaneApp {
                         Some(a) => self.run_code_action(&path, a),
                         None => self.notify("Nothing to organize", NoticeKind::Info),
                     }
-                } else if actions.is_empty() {
-                    self.notify("No quick fixes here", NoticeKind::Info);
                 } else {
-                    self.modal = Some(Modal::Actions { path, actions, selected: 0 });
+                    // A problem on the caret's line can also go to the AI, even with no fix for it.
+                    let line = self.buffers.active().filter(|b| b.path == path).map(|b| b.text.pos_to_line_col(b.text.primary().head).0 as u32);
+                    let ask_ai = line.filter(|l| {
+                        self.ai.has_agent()
+                            && self.lsp.mgr.diagnostics_at_line(&path, *l).iter().any(|d| matches!(d.severity, duet_lsp::Severity::Error | duet_lsp::Severity::Warning))
+                    });
+                    if actions.is_empty() && ask_ai.is_none() {
+                        self.notify("No quick fixes here", NoticeKind::Info);
+                    } else {
+                        self.modal = Some(Modal::Actions { path, actions, selected: 0, ask_ai });
+                    }
                 }
             }
             (Pending::Resolve { path }, LspResponse::ResolvedCodeAction(a)) => self.perform_code_action(&path, a),
@@ -596,7 +604,7 @@ impl CopaneApp {
                     self.modal = Some(Modal::WsSymbols { query: String::new(), sent: None, selected: 0, rows: vec![] });
                 }
             }
-            "ai.fixProblems" => self.fix_problems_with_ai(),
+            "ai.fixProblems" => self.fix_problems_with_ai(None),
             _ => return false,
         }
         true
@@ -670,39 +678,41 @@ impl CopaneApp {
         }
     }
 
-    /// Ctrl+K F: this file's problems (else all open files') go to the AI as one request.
-    fn fix_problems_with_ai(&mut self) {
-        let active = self.buffers.active().map(|b| b.path.clone());
-        let mut rows = self.problem_rows();
-        if let Some(p) = &active
-            && rows.iter().any(|r| &r.path == p)
-        {
-            rows.retain(|r| &r.path == p);
+    /// Ctrl+K F (copane's `sendProblems`): the errors and warnings on `at` (a file and 0-based
+    /// line), else the active file's, else every open file's, typed into the AI's prompt with
+    /// "fix these" and left for you to submit.
+    pub(super) fn fix_problems_with_ai(&mut self, at: Option<(PathBuf, u32)>) {
+        use duet_core::ai::{Problem, fix_problems_prompt, format_problems_for_agent};
+        let serious = |d: &duet_lsp::Diagnostic| matches!(d.severity, duet_lsp::Severity::Error | duet_lsp::Severity::Warning);
+        let root = self.root.clone();
+        let to_problem = |path: &Path, d: &duet_lsp::Diagnostic| Problem {
+            rel_path: path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/"),
+            line: d.range.start.line as usize + 1,
+            severity: if d.severity == duet_lsp::Severity::Error { 1 } else { 2 },
+            message: d.message.clone(),
+            source: d.source.clone(),
+            code: d.code.clone(),
+        };
+        let mut problems: Vec<Problem> = match &at {
+            Some((path, line)) => self.lsp.mgr.diagnostics_at_line(path, *line).into_iter().filter(|d| serious(d)).map(|d| to_problem(path, d)).collect(),
+            None => match self.buffers.active().map(|b| b.path.clone()) {
+                Some(p) => self.lsp.mgr.diagnostics(&p).iter().filter(|d| serious(d)).map(|d| to_problem(&p, d)).collect(),
+                None => vec![],
+            },
+        };
+        if problems.is_empty() && at.is_none() {
+            problems = self.lsp.mgr.all_diagnostics().iter().filter(|(_, d)| serious(d)).map(|(p, d)| to_problem(p, d)).collect();
         }
-        rows.retain(|r| r.sev <= 2);
-        if rows.is_empty() {
-            self.notify("No errors or warnings to fix", NoticeKind::Info);
+        if problems.is_empty() {
+            let msg = if at.is_some() { "No error or warning on this line" } else { "No errors or warnings in open files" };
+            self.notify(msg, NoticeKind::Info);
             return;
         }
-        let list: String = rows
-            .iter()
-            .take(50)
-            .map(|r| format!("{}:{}: {} {}\n", r.path.strip_prefix(&self.root).unwrap_or(&r.path).display(), r.at.line + 1, if r.sev == 1 { "error" } else { "warning" }, r.label))
-            .collect();
-        let instruction = "Fix these problems reported by the language server:";
-        if self.config.editor.save_before_ai {
-            self.save_all_buffers();
-        }
-        self.ai_visible = true;
-        if self.ai.send_to_agent(instruction, Some(&list), true) {
-            self.rv.turns.begin(instruction);
-            self.focus = Focus::Ai;
-        } else {
-            self.notify("The AI terminal is not running", NoticeKind::Warn);
-        }
+        let list = format_problems_for_agent(&mut problems, 40);
+        self.ask_ai(fix_problems_prompt(problems.len()), &list);
     }
 
-    // ---- typing: completion, signature help ----
+    // ---- typing: completion, signature help ----    // ---- typing: completion, signature help ----
 
     /// After the editor handled this frame's keys: what was typed may open completion or
     /// signature help.
@@ -1101,25 +1111,35 @@ impl CopaneApp {
 
     /// Code actions at the cursor. Returns whether to close.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn actions_ui(&mut self, ui: &mut egui::Ui, path: &Path, actions: &[CodeAction], selected: &mut usize, up: bool, down: bool, enter: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn actions_ui(&mut self, ui: &mut egui::Ui, path: &Path, actions: &[CodeAction], ask_ai: Option<u32>, selected: &mut usize, up: bool, down: bool, enter: bool) -> bool {
         ui.horizontal(|ui| {
             ui.label(RichText::new("\u{ea61}").monospace().color(c(col::WARN)));
             ui.label(RichText::new("Quick fix").strong());
         });
-        super::step(selected, actions.len(), up, down);
+        let n = actions.len() + usize::from(ask_ai.is_some());
+        super::step(selected, n, up, down);
         let mut pick = enter.then_some(*selected);
-        for (i, a) in actions.iter().enumerate() {
+        let ai_row = ask_ai.map(|_| (actions.len(), "Ask AI to fix", "AI"));
+        let rows = actions.iter().enumerate().map(|(i, a)| (i, a.title.as_str(), a.hint())).chain(ai_row);
+        for (i, title, hint) in rows {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
             if i == *selected {
                 ui.painter().rect_filled(rect, style::RADIUS_CHIP, c(col::SELECTION_BG));
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, style::RADIUS_CHIP, c(col::CURRENT_LINE_BG));
             }
-            ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, &a.title, FontId::proportional(13.0), c(col::TEXT));
-            ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, a.hint(), FontId::proportional(11.5), c(col::DIM));
+            ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), c(col::TEXT));
+            ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, hint, FontId::proportional(11.5), c(col::DIM));
             if resp.clicked() {
                 pick = Some(i);
             }
+        }
+        if let (Some(i), Some(line)) = (pick, ask_ai)
+            && i == actions.len()
+        {
+            self.fix_problems_with_ai(Some((path.to_path_buf(), line)));
+            return true;
         }
         if let Some(i) = pick
             && let Some(a) = actions.get(i).cloned()

@@ -377,9 +377,18 @@ impl AiPane {
         true
     }
 
-    /// The first terminal showing an error (for Ctrl+K E).
-    pub fn terminal_error(&self) -> Option<(String, ServiceError)> {
-        self.sessions.iter().filter(|s| !s.is_agent()).find_map(|s| s.error.clone().map(|e| (s.name.clone(), e)))
+    /// A terminal showing an error (for Ctrl+K E): the visible tab's, else the newest tab's.
+    /// Returns (tab name, its dev server command, the error).
+    pub fn terminal_error(&self) -> Option<(String, Option<String>, ServiceError)> {
+        let of = |s: &Session| {
+            let run = match &s.kind {
+                Kind::Service { command } => Some(command.clone()),
+                _ => None,
+            };
+            s.error.clone().map(|e| (s.name.clone(), run, e))
+        };
+        let shown = self.sessions.get(self.active).filter(|s| !s.is_agent()).and_then(of);
+        shown.or_else(|| self.sessions.iter().rev().filter(|s| !s.is_agent()).find_map(of))
     }
 
     pub fn shutdown(&mut self) {

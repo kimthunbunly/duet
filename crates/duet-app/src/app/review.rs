@@ -449,11 +449,7 @@ impl CopaneApp {
             self.notify("No changes to review", NoticeKind::Info);
             return;
         }
-        self.ai_visible = true;
-        let prompt = format!("{body}\n\nReview these changes for bugs. ");
-        if self.ai.send_to_agent("", Some(&prompt), false) {
-            self.focus = Focus::Ai;
-        }
+        self.ask_ai(duet_core::ai::REVIEW_PROMPT, &body);
     }
 
     // ---- drawing ----

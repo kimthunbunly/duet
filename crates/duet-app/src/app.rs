@@ -112,7 +112,8 @@ enum Modal {
     /// Problems, references, symbols in a file.
     Locations { title: String, query: String, selected: usize, rows: Vec<lsp::LocRow> },
     WsSymbols { query: String, sent: Option<String>, selected: usize, rows: Vec<lsp::LocRow> },
-    Actions { path: PathBuf, actions: Vec<duet_lsp::CodeAction>, selected: usize },
+    /// Quick fixes; `ask_ai`: the caret's line has a problem, offer "Ask AI to fix" for it.
+    Actions { path: PathBuf, actions: Vec<duet_lsp::CodeAction>, selected: usize, ask_ai: Option<u32> },
     Rename { text: String, path: PathBuf, at: duet_lsp::Position },
     Help,
     /// A right-click menu.
@@ -481,16 +482,11 @@ impl CopaneApp {
             "ai.fix" => self.send_context(Some("Find bugs in this code and fix them. Keep the change minimal and explain it.")),
             "ai.tests" => self.send_context(Some("Write tests for this code next to the existing tests, then run them.")),
             "ai.fixTerminalError" => match self.ai.terminal_error() {
-                Some((tab, err)) => {
-                    let prompt = duet_core::ai::format_terminal_error(&err, &self.root, &tab);
-                    self.ai_visible = true;
-                    if self.ai.send_to_agent("", Some(&prompt), false) {
-                        self.focus = Focus::Ai;
-                    } else {
-                        self.notify("The AI terminal is not running", NoticeKind::Warn);
-                    }
+                Some((tab, run, err)) => {
+                    let (typed, pasted) = duet_core::ai::format_terminal_error(&err, &self.root, &tab, run.as_deref());
+                    self.ask_ai(&typed, &pasted);
                 }
-                None => self.notify("No terminal shows an error", NoticeKind::Info),
+                None => self.notify("No terminal errors right now", NoticeKind::Info),
             },
             other if self.lsp_command(other, self.caret_rect) => {}
             other if self.git_command(other) => {}
@@ -531,6 +527,19 @@ impl CopaneApp {
                 let comment = line_comment_for(b.extension());
                 crate::line_ops::run(&mut b.text, id, comment);
             }
+        }
+    }
+
+    /// "Ask the AI" actions with a ready-made prompt (fix these problems, review these changes):
+    /// typed into the agent's prompt, left for you to submit, as Ctrl+L.
+    fn ask_ai(&mut self, typed: &str, pasted: &str) {
+        self.ai_visible = true;
+        if self.ai.send_to_agent(typed, Some(pasted), false) {
+            self.modal = None;
+            let ctx = self.ctx.clone();
+            self.run("focus.ai", &ctx);
+        } else {
+            self.notify("AI terminal is not running", NoticeKind::Warn);
         }
     }
 
@@ -1259,8 +1268,8 @@ impl CopaneApp {
                             close = true;
                         }
                     }
-                    Modal::Actions { path, actions, selected } => {
-                        if self.actions_ui(ui, path, actions, selected, up, down, enter) {
+                    Modal::Actions { path, actions, selected, ask_ai } => {
+                        if self.actions_ui(ui, path, actions, *ask_ai, selected, up, down, enter) {
                             close = true;
                         }
                     }
