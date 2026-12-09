@@ -60,11 +60,20 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 - Status bar (file, cursor position, notices), Ctrl+P file picker, F1 command palette.
 - `duet [path]` CLI argument, open folder dialog.
 
-### Phase 3: editor depth (port of `editor/`)
+### Phase 3: editor depth (port of `editor/`) ✅
 - Tree-sitter highlighting with copane's `highlights.scm` and syntax theme.
 - Find / replace bar, go to line, multi-cursor (Ctrl+D), line ops (move, duplicate, delete, comment).
 - Auto indent, auto closing brackets, word wrap, indent guides, bracket match, word occurrences.
 - Reload from disk, conflict bar (merge both / compare / use disk / keep mine), `merge.ts` three-way merge.
+
+Done: `duet-syntax` crate: Tree-sitter grammars (Rust, Python, JS, TS, TSX, Go, C, C++, JSON, CSS,
+HTML, Bash, TOML, YAML, Markdown) with copane's queries, painted with nvim precedence (Go and Rust
+queries first-wins), `#lua-match?`, `#set! priority`, injections one level deep (fenced code,
+`<script>`, inline Markdown), on a worker thread. Find / replace bar (smart case, live, n of m,
+scrollbar marks), Ctrl+D / select all occurrences, word occurrence and bracket match highlights,
+word wrap (Alt+Z, visual-row Up/Down), merge-conflict blocks with accept current / incoming / both,
+merge both + compare for files changed on disk. Not yet: incremental re-parse (whole file per edit,
+capped by `highlightMaxBytes`), regex / whole-word toggles in the find bar.
 
 ### Phase 4: AI pane ✅ (port of `ai/TerminalPane.tsx`, `AgentProcess.ts`, `sendToAgent.ts`, `services.ts`)
 - `duet-term`: PTY spawn of `ai.command`, alacritty_terminal grid, renderer in egui, input encoding,

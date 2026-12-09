@@ -91,6 +91,37 @@ pub fn counts(list: &[Hunk]) -> (usize, usize) {
     list.iter().fold((0, 0), |(a, r), h| (a + h.new_lines, r + h.old_lines))
 }
 
+/// Three-way merge (copane's `merge.ts`): the change base→theirs applied on top of mine. `None`
+/// when both sides changed the same or adjacent lines.
+pub fn merge_texts(base: &str, mine: &str, theirs: &str) -> Option<String> {
+    if mine == base || mine == theirs {
+        return Some(theirs.to_string());
+    }
+    if theirs == base {
+        return Some(mine.to_string());
+    }
+    let ours = hunks(base, mine);
+    let other = hunks(base, theirs);
+    // Base ranges, widened by a line of context each way like a patch with context 1.
+    let touches = |a: &Hunk, b: &Hunk| {
+        let (a0, a1) = (a.old_start, a.old_start + a.old_lines);
+        let (b0, b1) = (b.old_start, b.old_start + b.old_lines);
+        a0 <= b1 + 1 && b0 <= a1 + 1
+    };
+    if ours.iter().any(|a| other.iter().any(|b| touches(a, b))) {
+        return None;
+    }
+    // Apply every hunk to the base, last first so earlier line numbers stay valid.
+    let mut all: Vec<&Hunk> = ours.iter().chain(other.iter()).collect();
+    all.sort_by_key(|h| std::cmp::Reverse(h.old_start));
+    let mut l: Vec<&str> = lines(base);
+    for h in all {
+        let end = (h.old_start + h.old_lines).min(l.len());
+        l.splice(h.old_start.min(l.len())..end, h.added.iter().map(String::as_str));
+    }
+    Some(l.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +144,17 @@ mod tests {
         assert_eq!((hs[0].new_start, hs[0].new_lines), (1, 0));
         assert!(hs[0].covers(1));
         assert_eq!(revert_hunk("a\nc", &hs[0]), "a\nb\nc");
+    }
+
+    #[test]
+    fn three_way_merge() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n";
+        let mine = "1\nTWO\n3\n4\n5\n6\n7\n";
+        let theirs = "1\n2\n3\n4\n5\nSIX\n7\n";
+        assert_eq!(merge_texts(base, mine, theirs).as_deref(), Some("1\nTWO\n3\n4\n5\nSIX\n7\n"));
+        // Both changed line 2 (or next to it): no merge.
+        assert_eq!(merge_texts(base, mine, "1\n2\nTHREE\n4\n5\n6\n7\n"), None);
+        assert_eq!(merge_texts(base, base, theirs).as_deref(), Some(theirs));
+        assert_eq!(merge_texts(base, mine, base).as_deref(), Some(mine));
     }
 }

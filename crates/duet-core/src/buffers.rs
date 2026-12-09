@@ -266,6 +266,19 @@ impl BufferStore {
         }
     }
 
+    /// Conflict resolution: merge the disk's change into the buffer (three-way, from the text
+    /// last loaded). False when both changed the same lines.
+    pub fn merge_both(&mut self, id: BufferId) -> bool {
+        let Some(b) = self.by_id_mut(id) else { return false };
+        let Ok(l) = load_file(&b.path) else { return false };
+        let Some(merged) = crate::diff::merge_texts(&b.disk_text, &b.text.text(), &l.text) else { return false };
+        b.text.set_text(&merged);
+        b.disk_hash = l.hash;
+        b.disk_text = l.text;
+        b.conflict = false;
+        true
+    }
+
     /// Conflict resolution: keep the buffer; the next save overwrites the disk.
     pub fn keep_mine(&mut self, id: BufferId) {
         if let Some(b) = self.by_id_mut(id) {

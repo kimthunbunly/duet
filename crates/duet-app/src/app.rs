@@ -2,6 +2,7 @@
 //! commands, modals (picker, palette, go to line, confirm). Port of copane's `app/App.tsx`,
 //! `app/workspace.ts`, `keymap/appKeymap.ts` and the matching parts of `keymap/commands.ts`.
 
+mod editing;
 mod review;
 
 use crate::ai_pane::AiPane;
@@ -28,13 +29,15 @@ pub enum Focus {
     Tree,
     Editor,
     Ai,
+    /// The find bar's fields.
+    Find,
 }
 
 impl Focus {
     fn layer(self) -> Layer {
         match self {
             Focus::Tree => Layer::Tree,
-            Focus::Editor => Layer::Editor,
+            Focus::Editor | Focus::Find => Layer::Editor,
             Focus::Ai => Layer::Ai,
         }
     }
@@ -68,6 +71,7 @@ enum Modal {
     GotoLine { text: String },
     Confirm { title: String, body: String, options: Vec<(String, ConfirmAction)> },
     Turns { selected: usize, rows: Vec<review::TurnRow> },
+    Compare { title: String, rows: Vec<(char, String)> },
 }
 
 /// The project file list for Ctrl+P, built on a background thread.
@@ -100,6 +104,7 @@ pub struct CopaneApp {
     rv: review::ReviewState,
     /// The turns dialog asked once about files edited since: the next undo goes ahead.
     confirm_turn_undo: bool,
+    ed: editing::EditorState,
 }
 
 impl CopaneApp {
@@ -107,12 +112,14 @@ impl CopaneApp {
         crate::style::install(&cc.egui_ctx);
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
+        let wrap = config.editor.word_wrap;
         let tree = TreeModel::new(&root, config.tree.show_ignored);
         let ai = AiPane::new(root.clone(), config.ai.clone(), cc.egui_ctx.clone());
         let mut app = Self {
             ai,
             rv: review::ReviewState::new(&root),
             confirm_turn_undo: false,
+            ed: editing::EditorState::new(&cc.egui_ctx, wrap),
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -300,6 +307,16 @@ impl CopaneApp {
                 self.ai.new_terminal();
                 self.focus = Focus::Ai;
             }
+            "find.open" => self.open_find(false),
+            "find.replace" => self.open_find(true),
+            "edit.addOccurrence" => self.add_occurrence(),
+            "edit.allOccurrences" => self.all_occurrences(),
+            "view.wordWrap" => self.toggle_wrap(),
+            "conflict.acceptCurrent" => self.accept_conflict(duet_core::conflicts::Side::Current),
+            "conflict.acceptIncoming" => self.accept_conflict(duet_core::conflicts::Side::Incoming),
+            "conflict.acceptBoth" => self.accept_conflict(duet_core::conflicts::Side::Both),
+            "git.nextChange" => self.goto_conflict(1),
+            "git.prevChange" => self.goto_conflict(-1),
             "ai.nextChange" => self.goto_ai_change(1),
             "ai.prevChange" => self.goto_ai_change(-1),
             "ai.acceptChange" => self.accept_change(),
@@ -850,15 +867,26 @@ impl CopaneApp {
                     if ui.button("Keep mine").clicked() {
                         self.run("buffer.keepLocal", ui.ctx());
                     }
+                    if ui.button("Merge both").on_hover_text("Apply the disk's change on top of yours").clicked() {
+                        self.merge_disk();
+                    }
+                    if ui.button("Compare").clicked() {
+                        self.compare_disk();
+                    }
                 });
             });
         }
+        self.find_bar(ui);
+        self.conflict_bar(ui);
         self.review_bar(ui);
         let cfg = self.config.editor.clone();
-        let decor = self.decorations();
+        let mut decor = self.decorations();
+        self.editing_decorations(&mut decor);
         let reveal = std::mem::take(&mut self.rv.reveal);
+        let wrap = self.ed.wrap;
         let Some(b) = self.buffers.active_mut() else { return };
-        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal }.show(ui, b, events);
+        let view = self.ed.views.entry(b.id).or_default();
+        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap }.show(ui, b, view, events);
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -997,6 +1025,7 @@ impl CopaneApp {
                             close = true;
                         }
                     }
+                    Modal::Compare { title, rows } => editing::compare_ui(ui, title, rows),
                     Modal::Turns { selected, rows } => {
                         if self.turns_ui(ui, selected, rows, up, down, enter) {
                             close = true;
@@ -1135,6 +1164,7 @@ impl eframe::App for CopaneApp {
         }
         self.handle_fs_changes();
         self.review_tick(&ctx);
+        self.syntax_tick();
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
             let root = self.root.clone();
             self.rv.save_now(&root);
@@ -1161,7 +1191,7 @@ impl eframe::App for CopaneApp {
         let (editor_events, ai_events) = match self.focus {
             Focus::Editor => (self.peek_keys(events, &ctx), vec![]),
             Focus::Ai => (vec![], events),
-            Focus::Tree => (vec![], vec![]),
+            Focus::Tree | Focus::Find => (vec![], vec![]),
         };
 
         let status = Frame::new().fill(c(col::STATUS_BG));

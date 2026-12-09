@@ -1,13 +1,20 @@
-//! The code editor widget: draws a buffer (gutter, text, selections, carets) and edits it from
-//! keyboard and mouse input. Port of the drawing / input parts of copane's
-//! `editor/CodeEditorRenderable.ts`; highlighting and decorations come in phase 3.
+//! The code editor widget: draws a buffer (gutter, highlighted text, selections, carets, find
+//! matches, word occurrences, bracket match, conflict blocks) and edits it from keyboard and
+//! mouse input. Port of the drawing / input parts of copane's `editor/CodeEditorRenderable.ts`.
+//!
+//! Text is laid out in rows: one per line, or several when word wrap is on. The row layout is
+//! cached per buffer in [`ViewState`] with the last syntax highlights.
 
 use crate::style::c;
 use duet_core::buffers::Buffer;
 use duet_core::config::{CursorStyle, EditorConfig};
+use duet_core::conflicts::Conflict;
+use duet_core::search::Match;
 use duet_core::text::{EditKind, Selection, TextBuffer};
-use duet_core::theme::ui as col;
-use egui::{Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use duet_core::theme::{Rgba, syntax_style, ui as col};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, Event, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use std::sync::Arc;
 
 pub const TAB: usize = 4;
 
@@ -59,6 +66,7 @@ fn expand_tabs(line: &str) -> String {
 
 pub struct Metrics {
     pub font: FontId,
+    pub bold: FontId,
     pub char_w: f32,
     pub line_h: f32,
 }
@@ -66,15 +74,22 @@ pub struct Metrics {
 impl Metrics {
     pub fn new(ui: &egui::Ui, size: f32) -> Self {
         let font = FontId::monospace(size);
+        let bold = FontId::new(size, FontFamily::Name("mono-bold".into()));
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
         let line_h = (size * 1.45).round();
-        Self { font, char_w, line_h }
+        Self { font, bold, char_w, line_h }
     }
 }
 
 const CLOSERS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
+const BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
 
-/// What is drawn over the text besides the buffer: AI change marks, the reload flash, the peek.
+/// Background of a conflict's current side, its incoming side, and its marker lines.
+const CONFLICT_CURRENT_BG: Rgba = Rgba::hex(0x1e3322);
+const CONFLICT_INCOMING_BG: Rgba = Rgba::hex(0x1c2a3c);
+const CONFLICT_MARKER_BG: Rgba = Rgba::hex(0x2e2e2e);
+
+/// What is drawn over the text besides the buffer.
 #[derive(Default)]
 pub struct Decorations {
     /// Unreviewed AI changes: (first line, line count); 0 lines marks a deletion.
@@ -84,6 +99,11 @@ pub struct Decorations {
     pub flash_alpha: f32,
     /// Under line `after`: the lines an AI change replaced, with a hint.
     pub peek: Option<Peek>,
+    /// Find bar matches (sorted), and the current one.
+    pub find: Option<Arc<Vec<Match>>>,
+    pub find_current: Option<usize>,
+    /// Merge-conflict blocks in the file.
+    pub conflicts: Vec<Conflict>,
 }
 
 pub struct Peek {
@@ -92,54 +112,173 @@ pub struct Peek {
     pub title: String,
 }
 
+/// Rows of a buffer: (line, first char column). Without wrap there's one row per line and the
+/// lists stay empty.
+#[derive(Default)]
+struct Layout {
+    version: u64,
+    cols: usize,
+    rows: Vec<(u32, u32)>,
+    /// Index into `rows` of each line's first row.
+    first_row: Vec<u32>,
+}
+
+impl Layout {
+    fn build(t: &TextBuffer, cols: usize) -> Self {
+        let mut l = Layout { version: t.version, cols, ..Default::default() };
+        if cols == 0 {
+            return l;
+        }
+        let n = t.len_lines();
+        l.first_row.reserve(n);
+        for line in 0..n {
+            l.first_row.push(l.rows.len() as u32);
+            l.rows.push((line as u32, 0));
+            let text = t.line(line);
+            if text.len() <= cols {
+                continue; // fits, even with every byte one column wide
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let mut row_start = 0usize;
+            let mut v = 0usize; // visual column within the row
+            let mut last_space: Option<usize> = None;
+            let mut i = 0usize;
+            while i < chars.len() {
+                let ch = chars[i];
+                let w = if ch == '\t' { TAB - v % TAB } else { 1 };
+                if v + w > cols && i > row_start {
+                    // Break after the last space when it's in the second half of the row.
+                    let at = match last_space {
+                        Some(s) if s + 1 > row_start + cols / 2 => s + 1,
+                        _ => i,
+                    };
+                    l.rows.push((line as u32, at as u32));
+                    row_start = at;
+                    last_space = None;
+                    i = at;
+                    v = 0;
+                    continue;
+                }
+                if ch == ' ' {
+                    last_space = Some(i);
+                }
+                v += w;
+                i += 1;
+            }
+        }
+        l
+    }
+
+    fn row_count(&self, lines: usize) -> usize {
+        if self.cols == 0 { lines } else { self.rows.len() }
+    }
+
+    /// (line, start column, end column) of a row.
+    fn row(&self, t: &TextBuffer, r: usize) -> (usize, usize, usize) {
+        if self.cols == 0 {
+            return (r, 0, t.line_len(r));
+        }
+        let (line, start) = self.rows[r];
+        let end = match self.rows.get(r + 1) {
+            Some(&(l2, s2)) if l2 == line => s2 as usize,
+            _ => t.line_len(line as usize),
+        };
+        (line as usize, start as usize, end)
+    }
+
+    fn row_of(&self, line: usize, col: usize) -> usize {
+        if self.cols == 0 {
+            return line;
+        }
+        let first = self.first_row.get(line).copied().unwrap_or(0) as usize;
+        let mut r = first;
+        while r + 1 < self.rows.len() && self.rows[r + 1].0 as usize == line && self.rows[r + 1].1 as usize <= col {
+            r += 1;
+        }
+        r
+    }
+}
+
+/// Per-buffer view state the app keeps between frames.
+#[derive(Default)]
+pub struct ViewState {
+    layout: Layout,
+    /// Syntax highlights of `hl_version` of the text (drawn even when a little stale).
+    pub highlights: Option<Arc<duet_syntax::Lines>>,
+    pub hl_version: u64,
+    pub hl_requested: Option<u64>,
+}
+
+impl ViewState {
+    fn layout(&mut self, t: &TextBuffer, cols: usize) -> &Layout {
+        if self.layout.version != t.version || self.layout.cols != cols || (cols == 0 && !self.layout.rows.is_empty()) {
+            self.layout = Layout::build(t, cols);
+        }
+        &self.layout
+    }
+}
+
 pub struct EditorView<'a> {
     pub cfg: &'a EditorConfig,
     pub focused: bool,
     pub decor: &'a Decorations,
     /// The caret was moved by a command: scroll it to the middle of the view.
     pub reveal: bool,
+    pub wrap: bool,
+}
+
+fn color(r: Rgba) -> Color32 {
+    c(r)
 }
 
 impl EditorView<'_> {
-    pub fn show(&self, ui: &mut egui::Ui, buf: &mut Buffer, events: &[Event]) -> EditorOutput {
+    pub fn show(&self, ui: &mut egui::Ui, buf: &mut Buffer, view: &mut ViewState, events: &[Event]) -> EditorOutput {
         let mut out = EditorOutput::default();
         let m = Metrics::new(ui, self.cfg.font_size);
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
-        let lines = buf.text.len_lines();
-        let digits = lines.to_string().len().max(3);
+        let digits = buf.text.len_lines().to_string().len().max(3);
         let gutter_w = (digits as f32 + 3.0) * m.char_w;
         let text_left = rect.left() + gutter_w;
         let text_rect = Rect::from_min_max(pos2(text_left, rect.top()), rect.max);
         let rows_visible = (rect.height() / m.line_h).floor().max(1.0) as usize;
+        let cols = if self.wrap { (((text_rect.width() - m.char_w * 2.0) / m.char_w).floor() as usize).max(20) } else { 0 };
+        if self.wrap {
+            buf.scroll.0 = 0.0;
+        }
 
         // ---- input ----
         let mut moved = false;
         if self.focused {
             for ev in events {
-                moved |= self.handle_event(buf, ev, rows_visible, &mut out);
+                moved |= self.handle_event(buf, view, cols, ev, rows_visible, &mut out);
             }
         }
 
         // Mouse: click places the caret, drag selects, double-click selects a word,
         // Shift extends, Alt / Cmd-click adds a caret.
-        let pos_at = |buf: &Buffer, p: Pos2| -> usize {
-            let line = (((p.y - rect.top() + buf.scroll.1) / m.line_h).floor().max(0.0) as usize).min(lines.saturating_sub(1));
-            let vcol = ((p.x - text_left + buf.scroll.0) / m.char_w).round().max(0.0) as usize;
+        let hl = view.highlights.clone();
+        let layout = view.layout(&buf.text, cols);
+        let n_rows = layout.row_count(buf.text.len_lines());
+        let pos_at = |buf: &Buffer, layout: &Layout, p: Pos2| -> usize {
+            let r = (((p.y - rect.top() + buf.scroll.1) / m.line_h).floor().max(0.0) as usize).min(n_rows.saturating_sub(1));
+            let (line, start, end) = layout.row(&buf.text, r);
             let text = buf.text.line(line);
-            buf.text.line_col_to_pos(line, char_col(&text, vcol))
+            let base = visual_col(&text, start);
+            let vcol = ((p.x - text_left + buf.scroll.0) / m.char_w).round().max(0.0) as usize + base;
+            buf.text.line_col_to_pos(line, char_col(&text, vcol).clamp(start, end))
         };
         let mods = ui.input(|i| i.modifiers);
         if resp.double_clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let pos = pos_at(buf, p);
+            let pos = pos_at(buf, layout, p);
             let (s, e) = buf.text.word_at(pos);
             buf.text.selections = vec![Selection { anchor: s, head: e }];
             out.clicked = true;
         } else if resp.drag_started() || resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let pos = pos_at(buf, p);
+                let pos = pos_at(buf, layout, p);
                 if mods.shift {
                     let anchor = buf.text.primary().anchor;
                     buf.text.selections = vec![Selection { anchor, head: pos }];
@@ -155,7 +294,7 @@ impl EditorView<'_> {
         } else if resp.dragged()
             && let Some(p) = ui.input(|i| i.pointer.interact_pos())
         {
-            let pos = pos_at(buf, p);
+            let pos = pos_at(buf, layout, p);
             let last = buf.text.selections.len() - 1;
             buf.text.selections[last].head = pos;
             // Auto-scroll when dragging past the edges.
@@ -173,78 +312,144 @@ impl EditorView<'_> {
             });
             let d = ui.input(|i| i.smooth_scroll_delta);
             buf.scroll.1 -= d.y;
-            buf.scroll.0 -= d.x;
+            if !self.wrap {
+                buf.scroll.0 -= d.x;
+            }
         }
 
         // ---- scroll bounds and caret visibility ----
-        let max_y = ((lines as f32) * m.line_h - m.line_h).max(0.0);
+        let t = &buf.text;
+        let max_y = ((n_rows as f32) * m.line_h - m.line_h).max(0.0);
+        let (cline, ccol) = t.pos_to_line_col(t.primary().head);
+        let crow = layout.row_of(cline, ccol);
         if self.reveal {
-            let (line, _) = buf.text.pos_to_line_col(buf.text.primary().head);
-            let y = line as f32 * m.line_h;
+            let y = crow as f32 * m.line_h;
             if y < buf.scroll.1 || y + m.line_h * 3.0 > buf.scroll.1 + rect.height() {
                 buf.scroll.1 = y - rect.height() / 3.0;
             }
         }
         if moved {
-            let (line, col) = buf.text.pos_to_line_col(buf.text.primary().head);
-            let y = line as f32 * m.line_h;
+            let y = crow as f32 * m.line_h;
             if y < buf.scroll.1 {
                 buf.scroll.1 = y;
             } else if y + m.line_h > buf.scroll.1 + rect.height() {
                 buf.scroll.1 = y + m.line_h - rect.height();
             }
-            let x = visual_col(&buf.text.line(line), col) as f32 * m.char_w;
-            let w = text_rect.width() - m.char_w * 2.0;
-            if x < buf.scroll.0 {
-                buf.scroll.0 = (x - m.char_w * 4.0).max(0.0);
-            } else if x > buf.scroll.0 + w {
-                buf.scroll.0 = x - w;
+            if !self.wrap {
+                let x = visual_col(&t.line(cline), ccol) as f32 * m.char_w;
+                let w = text_rect.width() - m.char_w * 2.0;
+                if x < buf.scroll.0 {
+                    buf.scroll.0 = (x - m.char_w * 4.0).max(0.0);
+                } else if x > buf.scroll.0 + w {
+                    buf.scroll.0 = x - w;
+                }
             }
         }
         buf.scroll.1 = buf.scroll.1.clamp(0.0, max_y);
         buf.scroll.0 = buf.scroll.0.max(0.0);
 
         // ---- paint ----
+        let t = &buf.text;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, c(col::BG));
         painter.rect_filled(Rect::from_min_max(rect.min, pos2(text_left, rect.bottom())), 0.0, c(col::GUTTER_BG));
         let first = (buf.scroll.1 / m.line_h).floor() as usize;
         let y0 = rect.top() - (buf.scroll.1 - first as f32 * m.line_h);
-        let caret_lines: Vec<usize> = buf.text.selections.iter().map(|s| buf.text.pos_to_line_col(s.head).0).collect();
+        let caret_lines: Vec<usize> = t.selections.iter().map(|s| t.pos_to_line_col(s.head).0).collect();
         let text_painter = painter.with_clip_rect(text_rect);
-        for row in 0..=rows_visible + 1 {
-            let line = first + row;
-            if line >= lines {
+        let last_row = (first + rows_visible + 1).min(n_rows.saturating_sub(1));
+        let (first_line, last_line) = (layout.row(t, first.min(n_rows.saturating_sub(1))).0, layout.row(t, last_row).0);
+        let occurrences = occurrences(t, first_line, last_line);
+        let brackets = if self.focused { bracket_pair(t) } else { None };
+        let find = self.decor.find.clone();
+        let x_of = |text: &str, start: usize, col: usize| text_left - buf.scroll.0 + (visual_col(text, col) - visual_col(text, start)) as f32 * m.char_w;
+        let mut line_cache: Option<(usize, String)> = None;
+        for r in first..=last_row {
+            if r >= n_rows {
                 break;
             }
-            let y = y0 + row as f32 * m.line_h;
-            let text = buf.text.line(line);
+            let (line, start, end) = layout.row(t, r);
+            let text = match &line_cache {
+                Some((l, s)) if *l == line => s.clone(),
+                _ => {
+                    let s = t.line(line);
+                    line_cache = Some((line, s.clone()));
+                    s
+                }
+            };
+            let y = y0 + (r - first) as f32 * m.line_h;
+            let full = Rect::from_min_size(pos2(text_left, y), vec2(text_rect.width(), m.line_h));
             let is_caret_line = caret_lines.contains(&line);
-            if is_caret_line && self.cfg.highlight_cursor && buf.text.primary().is_empty() {
-                text_painter.rect_filled(Rect::from_min_size(pos2(text_left, y), vec2(text_rect.width(), m.line_h)), 0.0, c(col::CURRENT_LINE_BG));
+            if is_caret_line && self.cfg.highlight_cursor && t.primary().is_empty() {
+                text_painter.rect_filled(full, 0.0, c(col::CURRENT_LINE_BG));
             }
-            // Selections on this line.
-            let line_start = buf.text.rope().line_to_char(line);
-            let line_end = line_start + buf.text.line_len(line);
-            for s in &buf.text.selections {
-                if s.is_empty() || s.end() < line_start || s.start() > line_end + 1 {
+            // Conflict blocks.
+            if let Some(cf) = self.decor.conflicts.iter().find(|cf| line >= cf.start && line <= cf.end) {
+                let bg = if line == cf.start || line == cf.mid || line == cf.end || Some(line) == cf.base {
+                    CONFLICT_MARKER_BG
+                } else if line < cf.base.unwrap_or(cf.mid) {
+                    CONFLICT_CURRENT_BG
+                } else if line > cf.mid {
+                    CONFLICT_INCOMING_BG
+                } else {
+                    CONFLICT_MARKER_BG
+                };
+                text_painter.rect_filled(full, 0.0, color(bg));
+            }
+            // Reload flash.
+            if self.decor.flash_alpha > 0.0 && self.decor.flash.iter().any(|&(a, n)| line >= a && line < a + n) {
+                text_painter.rect_filled(full, 0.0, c(col::RELOAD_BG).gamma_multiply(self.decor.flash_alpha));
+            }
+            let span_rect = |a: usize, b: usize| {
+                let (a, b) = (a.clamp(start, end), b.clamp(start, end));
+                Rect::from_min_max(pos2(x_of(&text, start, a), y), pos2(x_of(&text, start, b), y + m.line_h))
+            };
+            // Word occurrences, find matches, bracket pair.
+            for &(l, a, b) in &occurrences {
+                if l == line && b > start && a < end.max(start + 1) {
+                    text_painter.rect_filled(span_rect(a, b), 2.0, c(col::WORD_OCCURRENCE_BG));
+                }
+            }
+            if let Some(f) = &find {
+                let from = f.partition_point(|mm| mm.line < line);
+                for (i, mm) in f[from..].iter().enumerate().take_while(|(_, mm)| mm.line == line) {
+                    if mm.end > start && mm.start < end.max(start + 1) {
+                        let current = self.decor.find_current == Some(from + i);
+                        text_painter.rect_filled(span_rect(mm.start, mm.end), 2.0, c(if current { col::FIND_CURRENT_BG } else { col::FIND_MATCH_BG }));
+                    }
+                }
+            }
+            if let Some((p1, p2)) = brackets {
+                for p in [p1, p2] {
+                    let (bl, bc) = t.pos_to_line_col(p);
+                    if bl == line && bc >= start && (bc < end || (bc == end && end == t.line_len(line))) {
+                        let r = span_rect(bc, bc + 1);
+                        text_painter.rect_filled(r, 2.0, c(col::BRACKET_MATCH_BG));
+                        text_painter.rect_stroke(r, 2.0, Stroke::new(1.0, c(col::DIM)), egui::StrokeKind::Inside);
+                    }
+                }
+            }
+            // Selections on this row.
+            let line_start = t.rope().line_to_char(line);
+            let line_len = t.line_len(line);
+            for s in &t.selections {
+                if s.is_empty() || s.end() < line_start + start || s.start() > line_start + end + 1 {
                     continue;
                 }
-                let a = s.start().max(line_start) - line_start;
-                let b = s.end().min(line_end) - line_start;
-                let xa = text_left - buf.scroll.0 + visual_col(&text, a) as f32 * m.char_w;
-                let mut xb = text_left - buf.scroll.0 + visual_col(&text, b) as f32 * m.char_w;
-                if s.end() > line_end {
+                if s.end() == line_start + start && s.start() < line_start + start {
+                    continue;
+                }
+                let a = s.start().max(line_start + start) - line_start;
+                let b = s.end().min(line_start + end) - line_start;
+                let mut xb = x_of(&text, start, b);
+                if s.end() > line_start + line_len && end == line_len {
                     xb += m.char_w * 0.6; // the line break is selected
                 }
-                if s.end() == line_start && s.start() < line_start {
-                    continue;
-                }
-                text_painter.rect_filled(Rect::from_min_max(pos2(xa, y), pos2(xb, y + m.line_h)), 0.0, c(col::SELECTION_BG));
+                text_painter.rect_filled(Rect::from_min_max(pos2(x_of(&text, start, a), y), pos2(xb, y + m.line_h)), 0.0, c(col::SELECTION_BG));
             }
-            // Indent guides.
-            if self.cfg.indent_guides {
-                let indent = visual_col(&text, buf.text.first_non_blank(line));
+            // Indent guides (first row of a line only).
+            if self.cfg.indent_guides && start == 0 {
+                let indent = visual_col(&text, t.first_non_blank(line));
                 let mut g = TAB;
                 while g < indent {
                     let x = text_left - buf.scroll.0 + g as f32 * m.char_w + 0.5;
@@ -252,13 +457,9 @@ impl EditorView<'_> {
                     g += TAB;
                 }
             }
-            // Reload flash, and the AI change marker in the gutter.
-            if self.decor.flash_alpha > 0.0 && self.decor.flash.iter().any(|&(a, n)| line >= a && line < a + n) {
-                let fl = c(col::RELOAD_BG).gamma_multiply(self.decor.flash_alpha);
-                text_painter.rect_filled(Rect::from_min_size(pos2(text_left, y), vec2(text_rect.width(), m.line_h)), 0.0, fl);
-            }
+            // AI change marker in the gutter.
             for &(a, n) in &self.decor.ai {
-                if n == 0 && line == a {
+                if n == 0 && line == a && start == 0 {
                     painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 1.0, y - 1.0), vec2(6.0, 2.0)), 0.0, c(col::AI_EDIT));
                 } else if line >= a && line < a + n {
                     painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(3.0, m.line_h)), 0.0, c(col::AI_EDIT));
@@ -266,78 +467,96 @@ impl EditorView<'_> {
             }
             // Text.
             let ty = y + (m.line_h - m.font.size) / 2.0 - 1.0;
-            text_painter.text(pos2(text_left - buf.scroll.0, ty), egui::Align2::LEFT_TOP, expand_tabs(&text), m.font.clone(), c(col::TEXT));
-            // Line number.
-            let num_color = if is_caret_line { c(col::TEXT) } else { c(col::GUTTER_FG) };
-            painter.text(pos2(text_left - m.char_w * 1.5, ty), egui::Align2::RIGHT_TOP, (line + 1).to_string(), m.font.clone(), num_color);
+            let spans = hl.as_ref().and_then(|h| h.get(line)).map(Vec::as_slice).unwrap_or(&[]);
+            let job = row_job(&text, start, end, spans, &m);
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            text_painter.galley(pos2(text_left - buf.scroll.0, ty), galley, c(col::TEXT));
+            if start > 0 {
+                // A wrapped row: a faint mark in the gutter.
+                painter.text(pos2(text_left - m.char_w * 1.5, ty), egui::Align2::RIGHT_TOP, "↪", m.font.clone(), c(col::INDENT_GUIDE));
+            } else {
+                let num_color = if is_caret_line { c(col::TEXT) } else { c(col::GUTTER_FG) };
+                painter.text(pos2(text_left - m.char_w * 1.5, ty), egui::Align2::RIGHT_TOP, (line + 1).to_string(), m.font.clone(), num_color);
+            }
         }
         // Carets (blink only while focused).
         if self.focused {
             let blink_on = (ui.input(|i| i.time) * 1.0).fract() < 0.6;
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-            if blink_on || moved {
-                for s in &buf.text.selections {
-                    let (line, colx) = buf.text.pos_to_line_col(s.head);
-                    if line < first || line > first + rows_visible + 1 {
-                        continue;
-                    }
-                    let text = buf.text.line(line);
-                    let x = text_left - buf.scroll.0 + visual_col(&text, colx) as f32 * m.char_w;
-                    let y = y0 + (line - first) as f32 * m.line_h;
-                    let r = match self.cfg.cursor_style {
+            for (i, s) in t.selections.iter().enumerate() {
+                let (line, colx) = t.pos_to_line_col(s.head);
+                let r = layout.row_of(line, colx);
+                if r < first || r > first + rows_visible + 1 {
+                    continue;
+                }
+                let (_, start, _) = layout.row(t, r);
+                let text = t.line(line);
+                let x = x_of(&text, start, colx);
+                let y = y0 + (r - first) as f32 * m.line_h;
+                if blink_on || moved {
+                    let cr = match self.cfg.cursor_style {
                         CursorStyle::Line => Rect::from_min_size(pos2(x - 1.0, y + 1.0), vec2(2.0, m.line_h - 2.0)),
                         CursorStyle::Block => Rect::from_min_size(pos2(x, y + 1.0), vec2(m.char_w, m.line_h - 2.0)),
                         CursorStyle::Underline => Rect::from_min_size(pos2(x, y + m.line_h - 3.0), vec2(m.char_w, 2.0)),
                     };
                     let color = if self.cfg.cursor_style == CursorStyle::Block { c(col::CURSOR).gamma_multiply(0.6) } else { c(col::CURSOR) };
-                    text_painter.rect_filled(r, 0.0, color);
+                    text_painter.rect_filled(cr, 0.0, color);
                 }
-            }
-            // IME candidate window placement.
-            let (line, colx) = buf.text.pos_to_line_col(buf.text.primary().head);
-            if line >= first {
-                let x = text_left - buf.scroll.0 + visual_col(&buf.text.line(line), colx) as f32 * m.char_w;
-                let y = y0 + (line - first) as f32 * m.line_h;
-                let cursor_rect = Rect::from_min_size(pos2(x, y), vec2(2.0, m.line_h));
-                ui.output_mut(|o| {
-                    o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect, cursor_rect, should_interrupt_composition: false });
-                });
+                // IME candidate window placement, at the primary caret.
+                if i == t.selections.len() - 1 {
+                    let cursor_rect = Rect::from_min_size(pos2(x, y), vec2(2.0, m.line_h));
+                    ui.output_mut(|o| {
+                        o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect, cursor_rect, should_interrupt_composition: false });
+                    });
+                }
             }
         }
         // The peek: what an AI change replaced, under its last line.
-        if let Some(pk) = &self.decor.peek
-            && pk.after + 1 >= first
-        {
-            let y = y0 + (pk.after + 1 - first) as f32 * m.line_h;
-            let shown = pk.removed.len().min(12);
-            let h = (shown as f32 + 1.6) * m.line_h + if shown == 0 { m.line_h * 0.2 } else { 0.0 };
-            let r = Rect::from_min_size(pos2(text_left + 4.0, y + 2.0), vec2(text_rect.width() - 16.0, h));
-            painter.rect_filled(r, 4.0, c(col::PANEL_BG));
-            painter.rect_stroke(r, 4.0, Stroke::new(1.0, c(col::AI_EDIT)), egui::StrokeKind::Inside);
-            painter.text(pos2(r.left() + 10.0, r.top() + 4.0), egui::Align2::LEFT_TOP, &pk.title, FontId::proportional(12.0), c(col::AI_EDIT));
-            let body = painter.with_clip_rect(r.shrink(2.0));
-            for (i, l) in pk.removed.iter().take(shown).enumerate() {
-                let ly = r.top() + (i as f32 + 1.2) * m.line_h;
-                body.rect_filled(Rect::from_min_size(pos2(r.left() + 2.0, ly), vec2(r.width() - 4.0, m.line_h)), 0.0, c(col::DIFF_REMOVED_BG));
-                body.text(pos2(r.left() + 10.0, ly + (m.line_h - m.font.size) / 2.0 - 1.0), egui::Align2::LEFT_TOP, format!("- {}", expand_tabs(l)), m.font.clone(), c(col::TEXT));
-            }
-            if pk.removed.len() > shown {
-                body.text(pos2(r.right() - 10.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, format!("…{} more", pk.removed.len() - shown), FontId::proportional(11.0), c(col::DIM));
+        if let Some(pk) = &self.decor.peek {
+            let after_row = layout.row_of(pk.after, usize::MAX);
+            if after_row + 1 >= first {
+                let y = y0 + (after_row + 1 - first) as f32 * m.line_h;
+                let shown = pk.removed.len().min(12);
+                let h = (shown as f32 + 1.6) * m.line_h + if shown == 0 { m.line_h * 0.2 } else { 0.0 };
+                let r = Rect::from_min_size(pos2(text_left + 4.0, y + 2.0), vec2(text_rect.width() - 16.0, h));
+                painter.rect_filled(r, 4.0, c(col::PANEL_BG));
+                painter.rect_stroke(r, 4.0, Stroke::new(1.0, c(col::AI_EDIT)), egui::StrokeKind::Inside);
+                painter.text(pos2(r.left() + 10.0, r.top() + 4.0), egui::Align2::LEFT_TOP, &pk.title, FontId::proportional(12.0), c(col::AI_EDIT));
+                let body = painter.with_clip_rect(r.shrink(2.0));
+                for (i, l) in pk.removed.iter().take(shown).enumerate() {
+                    let ly = r.top() + (i as f32 + 1.2) * m.line_h;
+                    body.rect_filled(Rect::from_min_size(pos2(r.left() + 2.0, ly), vec2(r.width() - 4.0, m.line_h)), 0.0, c(col::DIFF_REMOVED_BG));
+                    body.text(pos2(r.left() + 10.0, ly + (m.line_h - m.font.size) / 2.0 - 1.0), egui::Align2::LEFT_TOP, format!("- {}", expand_tabs(l)), m.font.clone(), c(col::TEXT));
+                }
+                if pk.removed.len() > shown {
+                    body.text(pos2(r.right() - 10.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, format!("…{} more", pk.removed.len() - shown), FontId::proportional(11.0), c(col::DIM));
+                }
             }
         }
-        // Vertical scrollbar thumb.
-        if lines as f32 * m.line_h > rect.height() {
-            let total = lines as f32 * m.line_h + rect.height() - m.line_h;
+        // Vertical scrollbar thumb, with find matches marked along it.
+        if n_rows as f32 * m.line_h > rect.height() {
+            let total = n_rows as f32 * m.line_h + rect.height() - m.line_h;
             let h = (rect.height() / total * rect.height()).max(20.0);
-            let t = buf.scroll.1 / (total - rect.height()).max(1.0);
-            let y = rect.top() + t * (rect.height() - h);
+            let tt = buf.scroll.1 / (total - rect.height()).max(1.0);
+            let y = rect.top() + tt * (rect.height() - h);
             painter.rect_filled(Rect::from_min_size(pos2(rect.right() - 8.0, y), vec2(6.0, h)), 3.0, c(col::SCROLL_THUMB));
+        }
+        if let Some(f) = &find {
+            let n = t.len_lines().max(1) as f32;
+            let mut last_y = f32::MIN;
+            for mm in f.iter() {
+                let y = rect.top() + mm.line as f32 / n * rect.height();
+                if y - last_y >= 2.0 {
+                    painter.rect_filled(Rect::from_min_size(pos2(rect.right() - 4.0, y), vec2(4.0, 2.0)), 0.0, c(col::FIND_CURRENT_BG));
+                    last_y = y;
+                }
+            }
         }
         out
     }
 
     /// Handles one input event; returns whether the caret moved or the text changed (scroll to it).
-    fn handle_event(&self, buf: &mut Buffer, ev: &Event, page: usize, out: &mut EditorOutput) -> bool {
+    fn handle_event(&self, buf: &mut Buffer, view: &mut ViewState, cols: usize, ev: &Event, page: usize, out: &mut EditorOutput) -> bool {
         let t = &mut buf.text;
         match ev {
             Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => {
@@ -360,7 +579,7 @@ impl EditorView<'_> {
                 cut(t);
                 true
             }
-            Event::Key { key, pressed: true, modifiers, .. } => self.handle_key(t, *key, *modifiers, page),
+            Event::Key { key, pressed: true, modifiers, .. } => self.handle_key(t, view, cols, *key, *modifiers, page),
             _ => false,
         }
     }
@@ -409,7 +628,7 @@ impl EditorView<'_> {
         t.edit_selections(EditKind::Insert, |_, _| s.to_string());
     }
 
-    fn handle_key(&self, t: &mut TextBuffer, key: Key, m: Modifiers, page: usize) -> bool {
+    fn handle_key(&self, t: &mut TextBuffer, view: &mut ViewState, cols: usize, key: Key, m: Modifiers, page: usize) -> bool {
         let mac = cfg!(target_os = "macos");
         let shift = m.shift;
         let word = crate::keys::word_mod(m);
@@ -445,10 +664,10 @@ impl EditorView<'_> {
                 let n = t.len_chars();
                 t.move_carets(shift, |_, _| if key == Key::ArrowUp { 0 } else { n });
             }
-            Key::ArrowUp => vertical(t, -1, shift),
-            Key::ArrowDown => vertical(t, 1, shift),
-            Key::PageUp => vertical(t, -(page as isize), shift),
-            Key::PageDown => vertical(t, page as isize, shift),
+            Key::ArrowUp => vertical(t, view, cols, -1, shift),
+            Key::ArrowDown => vertical(t, view, cols, 1, shift),
+            Key::PageUp => vertical(t, view, cols, -(page as isize), shift),
+            Key::PageDown => vertical(t, view, cols, page as isize, shift),
             Key::Home if m.command => t.move_carets(shift, |_, _| 0),
             Key::End if m.command => {
                 let n = t.len_chars();
@@ -567,25 +786,186 @@ impl EditorView<'_> {
     }
 }
 
-fn vertical(t: &mut TextBuffer, delta: isize, extend: bool) {
+/// Up / Down by rows (visual rows when wrapping), keeping the column the move started from.
+fn vertical(t: &mut TextBuffer, view: &mut ViewState, cols: usize, delta: isize, extend: bool) {
+    let layout = view.layout(t, cols);
+    let n_rows = layout.row_count(t.len_lines()) as isize;
     let goal = t.goal_col.unwrap_or_else(|| {
         let (line, col) = t.pos_to_line_col(t.primary().head);
-        visual_col(&t.line(line), col)
+        let (_, start, _) = layout.row(t, layout.row_of(line, col));
+        let text = t.line(line);
+        visual_col(&text, col) - visual_col(&text, start)
     });
-    let lines = t.len_lines() as isize;
-    t.move_carets(extend, |t, s| {
-        let (line, _) = t.pos_to_line_col(s.head);
-        let target = line as isize + delta;
-        if target < 0 {
-            return 0;
-        }
-        if target >= lines {
-            return t.len_chars();
-        }
-        let text = t.line(target as usize);
-        t.line_col_to_pos(target as usize, char_col(&text, goal))
+    let targets: Vec<usize> = t
+        .selections
+        .iter()
+        .map(|s| {
+            let (line, col) = t.pos_to_line_col(s.head);
+            let target = layout.row_of(line, col) as isize + delta;
+            if target < 0 {
+                return 0;
+            }
+            if target >= n_rows {
+                return t.len_chars();
+            }
+            let (tl, start, end) = layout.row(t, target as usize);
+            let text = t.line(tl);
+            let mut c = char_col(&text, visual_col(&text, start) + goal).clamp(start, end);
+            // Past the end of a wrapped row: stay on it, not at the next row's start.
+            if c == end && end < t.line_len(tl) && end > start {
+                c = end - 1;
+            }
+            t.line_col_to_pos(tl, c)
+        })
+        .collect();
+    let mut i = 0;
+    t.move_carets(extend, |_, _| {
+        i += 1;
+        targets[i - 1]
     });
     t.goal_col = Some(goal);
+}
+
+/// One row of text as styled runs: syntax colours from `spans` (byte offsets in the line).
+fn row_job(text: &str, start: usize, end: usize, spans: &[duet_syntax::Span], m: &Metrics) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut run = String::new();
+    let mut run_cap: Option<&'static str> = None;
+    let flush = |job: &mut LayoutJob, run: &mut String, cap: Option<&'static str>| {
+        if run.is_empty() {
+            return;
+        }
+        let st = syntax_style(cap.unwrap_or("default"));
+        let fmt = TextFormat {
+            font_id: if st.bold { m.bold.clone() } else { m.font.clone() },
+            color: c(st.fg),
+            italics: st.italic,
+            underline: if st.underline { Stroke::new(1.0, c(st.fg)) } else { Stroke::NONE },
+            ..Default::default()
+        };
+        job.append(run, 0.0, fmt);
+        run.clear();
+    };
+    let mut v = 0usize;
+    let mut si = 0usize;
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        let w = if ch == '\t' { TAB - v % TAB } else { 1 };
+        if ci >= end {
+            break;
+        }
+        if ci < start {
+            v += w;
+            continue;
+        }
+        while si < spans.len() && (spans[si].end as usize) <= bi {
+            si += 1;
+        }
+        let cap = spans.get(si).filter(|s| (s.start as usize) <= bi).map(|s| s.capture);
+        if cap != run_cap {
+            flush(&mut job, &mut run, run_cap);
+            run_cap = cap;
+        }
+        if ch == '\t' {
+            run.extend(std::iter::repeat_n(' ', w));
+        } else {
+            run.push(ch);
+        }
+        v += w;
+    }
+    flush(&mut job, &mut run, run_cap);
+    job
+}
+
+/// Other places of the word at the caret (or of the selected text) on lines first..=last:
+/// (line, start, end) char columns.
+fn occurrences(t: &TextBuffer, first: usize, last: usize) -> Vec<(usize, usize, usize)> {
+    if t.selections.len() > 1 {
+        return vec![];
+    }
+    let p = t.primary();
+    let (needle, whole, own) = if p.is_empty() {
+        let (s, e) = t.word_at(p.head);
+        if e <= s || !t.char_at(s).is_some_and(duet_core::text::is_word) {
+            return vec![];
+        }
+        (t.slice(s, e), true, s)
+    } else {
+        let s = t.slice(p.start(), p.end());
+        if s.contains('\n') || s.trim().is_empty() || s.chars().count() > 200 {
+            return vec![];
+        }
+        (s, false, p.start())
+    };
+    let n: Vec<char> = needle.chars().collect();
+    let mut out = vec![];
+    for line in first..=last.min(t.len_lines().saturating_sub(1)) {
+        let text = t.line(line);
+        if !text.contains(&needle) {
+            continue;
+        }
+        let hay: Vec<char> = text.chars().collect();
+        let base = t.rope().line_to_char(line);
+        let mut i = 0;
+        while i + n.len() <= hay.len() {
+            if hay[i..i + n.len()] == n[..] {
+                let e = i + n.len();
+                let bounded = !whole || ((i == 0 || !duet_core::text::is_word(hay[i - 1])) && (e == hay.len() || !duet_core::text::is_word(hay[e])));
+                if bounded && base + i != own {
+                    out.push((line, i, e));
+                }
+                if bounded {
+                    i = e;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    // A word seen only at the caret isn't worth marking.
+    out
+}
+
+/// The bracket at (or just before) the caret and its partner.
+fn bracket_pair(t: &TextBuffer) -> Option<(usize, usize)> {
+    let p = t.primary();
+    if !p.is_empty() {
+        return None;
+    }
+    let at = |pos: usize| t.char_at(pos).and_then(|c| BRACKETS.iter().find(|(o, cl)| *o == c || *cl == c).map(|b| (pos, c, *b)));
+    let (pos, ch, (open, close)) = at(p.head).or_else(|| p.head.checked_sub(1).and_then(at))?;
+    const LIMIT: usize = 50_000;
+    let rope = t.rope();
+    let mut depth = 0i32;
+    if ch == open {
+        for (i, c) in rope.chars_at(pos).enumerate().take(LIMIT) {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((pos, pos + i));
+                }
+            }
+        }
+    } else {
+        let mut it = rope.chars_at(pos + 1);
+        let mut i = pos + 1;
+        while let Some(c) = it.prev() {
+            i -= 1;
+            if pos - i > LIMIT {
+                break;
+            }
+            if c == close {
+                depth += 1;
+            } else if c == open {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, pos));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Home: the first non-blank column, or column 0 when already there.
@@ -652,6 +1032,40 @@ mod tests {
         assert_eq!(char_col("\tab", 1), 0);
         assert_eq!(char_col("\tab", 3), 1);
         assert_eq!(expand_tabs("a\tb"), "a   b");
+    }
+
+    #[test]
+    fn wrap_layout() {
+        let t = TextBuffer::new("short\naaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk\nx");
+        let l = Layout::build(&t, 20);
+        // The long line breaks after spaces: "aaaa bbbb cccc dddd " / "eeee ffff gggg hhhh " / ...
+        assert_eq!(l.row_count(3), 5);
+        assert_eq!(l.row(&t, 1), (1, 0, 20));
+        assert_eq!(l.row(&t, 2), (1, 20, 40));
+        assert_eq!(l.row(&t, 3), (1, 40, 54));
+        assert_eq!(l.row(&t, 4), (2, 0, 1));
+        assert_eq!(l.row_of(1, 25), 2);
+        assert_eq!(l.row_of(2, 0), 4);
+        let none = Layout::build(&t, 0);
+        assert_eq!(none.row_count(3), 3);
+        assert_eq!(none.row(&t, 1), (1, 0, 54));
+        // Down moves by visual rows.
+        let mut t = t;
+        let mut v = ViewState::default();
+        t.set_caret(t.line_col_to_pos(1, 3));
+        vertical(&mut t, &mut v, 20, 1, false);
+        assert_eq!(t.pos_to_line_col(t.primary().head), (1, 23));
+    }
+
+    #[test]
+    fn brackets() {
+        let mut t = TextBuffer::new("f(a[1], {b})");
+        t.set_caret(1);
+        assert_eq!(bracket_pair(&t), Some((1, 11)));
+        t.set_caret(12); // just after the last ')'
+        assert_eq!(bracket_pair(&t), Some((1, 11)));
+        t.set_caret(8);
+        assert_eq!(bracket_pair(&t), Some((8, 10)));
     }
 
     #[test]
