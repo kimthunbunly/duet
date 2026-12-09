@@ -164,8 +164,9 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
    "Ask AI to fix".
 8. ✅ Committing accepts AI changes (review follows git).
 9. ✅ Ctrl+P `@` / `#` / `:` modes, recent files first, `ctrl+o` symbols, regex symbol fallback.
-10. Mouse: Ctrl/Alt-click definition, gutter click / drag selects lines, marker click peeks,
-    middle-click closes tabs, wheel over tabs cycles.
+10. ✅ Mouse: Ctrl/Alt-click definition, gutter click / drag selects lines, marker click peeks,
+    middle-click closes tabs, wheel over tabs cycles. (Definition is Cmd/Ctrl-click; Alt-click
+    keeps adding a caret: copane's Alt-click was a stand-in for terminals that keep Ctrl-click.)
 11. AI pane: copy on mouse release, clicks forwarded to the CLI, the last agent can't be closed,
     trust question pulls focus, a shell exiting 0 closes its tab, dev server restart button.
 12. Worktree agents and the merge dialog (`ai.mergeAgent`).

@@ -189,6 +189,8 @@ pub struct CopaneApp {
     search: search::SearchPanel,
     /// How many of the picker's rows are recent files.
     picker_recent: usize,
+    /// Wheel movement over the tab row not yet turned into a tab switch.
+    tab_wheel: f32,
 }
 
 impl CopaneApp {
@@ -225,6 +227,7 @@ impl CopaneApp {
             tree_drag: None,
             search: search::SearchPanel::default(),
             picker_recent: 0,
+            tab_wheel: 0.0,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -1075,6 +1078,14 @@ impl CopaneApp {
         }
         if let Some(at) = out.context_menu {
             self.open_editor_menu(at);
+        }
+        match out.gutter_peek {
+            Some((line, true)) => self.peek_ai_at(line),
+            Some((line, false)) => {
+                self.caret_to_line(line);
+                self.peek_hunk();
+            }
+            None => {}
         }
     }
 

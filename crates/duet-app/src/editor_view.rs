@@ -33,6 +33,8 @@ pub struct EditorOutput {
     pub definition: Option<usize>,
     /// Right-click: open the editor's menu here.
     pub context_menu: Option<Pos2>,
+    /// A click on a change marker in the gutter: (line, an AI change rather than a git one).
+    pub gutter_peek: Option<(usize, bool)>,
 }
 
 /// Problems in a file, and per line the worst one's (severity, message).
@@ -45,6 +47,17 @@ pub struct Diag {
     pub end: (usize, usize),
     /// 1 error, 2 warning, 3 info.
     pub severity: u8,
+}
+
+/// Whole lines `a` to `b` (either order) selected, the caret at the `b` end, as VS Code's gutter.
+fn select_lines(t: &mut duet_core::text::TextBuffer, a: usize, b: usize) {
+    let last = t.len_lines().saturating_sub(1);
+    let (a, b) = (a.min(last), b.min(last));
+    let start_of = |t: &duet_core::text::TextBuffer, l: usize| t.line_col_to_pos(l, 0);
+    let after = |t: &duet_core::text::TextBuffer, l: usize| if l < last { t.line_col_to_pos(l + 1, 0) } else { t.len_chars() };
+    let (anchor, head) = if b >= a { (start_of(t, a), after(t, b)) } else { (after(t, a), start_of(t, b)) };
+    t.selections = vec![Selection { anchor, head }];
+    t.goal_col = None;
 }
 
 pub fn severity_color(sev: u8) -> Color32 {
@@ -261,6 +274,10 @@ pub struct ViewState {
     pub highlights: Option<Arc<duet_syntax::Lines>>,
     pub hl_version: u64,
     pub hl_requested: Option<u64>,
+    /// A press in the gutter is in progress (its release must not move the caret).
+    gutter_press: bool,
+    /// Dragging in the gutter selects whole lines from this one.
+    gutter_anchor: Option<usize>,
 }
 
 impl ViewState {
@@ -315,6 +332,7 @@ impl EditorView<'_> {
         // Mouse: click places the caret, drag selects, double-click selects a word,
         // Shift extends, Alt / Cmd-click adds a caret.
         let hl = view.highlights.clone();
+        let (mut g_press, mut g_anchor) = (view.gutter_press, view.gutter_anchor);
         let layout = view.layout(&buf.text, cols);
         let n_rows = layout.row_count(buf.text.len_lines());
         let pos_at = |buf: &Buffer, layout: &Layout, p: Pos2| -> usize {
@@ -326,6 +344,43 @@ impl EditorView<'_> {
             buf.text.line_col_to_pos(line, char_col(&text, vcol).clamp(start, end))
         };
         let mods = ui.input(|i| i.modifiers);
+        // The gutter (copane): a click on a change marker opens that change; other clicks select
+        // whole lines, and dragging extends the range.
+        let (press, down, ptr) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
+        if press
+            && resp.hovered()
+            && let Some(p) = ptr
+            && p.x < text_left
+        {
+            g_press = true;
+            let line = buf.text.pos_to_line_col(pos_at(buf, layout, pos2(text_left, p.y))).0;
+            let ai = self.decor.ai.iter().any(|&(a, n)| if n == 0 { line == a } else { line >= a && line < a + n });
+            let git = self.decor.git.as_ref().is_some_and(|g| g.contains_key(&line));
+            out.clicked = true;
+            if ai && p.x < rect.left() + 10.0 {
+                out.gutter_peek = Some((line, true));
+            } else if git && p.x >= text_left - 10.0 {
+                out.gutter_peek = Some((line, false));
+            } else {
+                g_anchor = Some(line);
+                select_lines(&mut buf.text, line, line);
+            }
+        } else if down
+            && let (Some(anchor), Some(p)) = (g_anchor, ptr)
+        {
+            let line = buf.text.pos_to_line_col(pos_at(buf, layout, pos2(text_left, p.y))).0;
+            select_lines(&mut buf.text, anchor, line);
+            if p.y > rect.bottom() {
+                buf.scroll.1 += m.line_h;
+            } else if p.y < rect.top() {
+                buf.scroll.1 -= m.line_h;
+            }
+        }
+        let gutter_gesture = g_press;
+        if !down {
+            g_press = false;
+            g_anchor = None;
+        }
         let secondary = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
         if resp.secondary_clicked()
             && let Some(p) = resp.interact_pointer_pos()
@@ -339,8 +394,8 @@ impl EditorView<'_> {
             }
             out.clicked = true;
             out.context_menu = Some(p);
-        } else if secondary {
-            // A right-button drag selects nothing.
+        } else if secondary || gutter_gesture {
+            // A right-button drag selects nothing; the gutter handled its own press above.
         } else if resp.double_clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -708,6 +763,8 @@ impl EditorView<'_> {
                 }
             }
         }
+        view.gutter_press = g_press;
+        view.gutter_anchor = g_anchor;
         out
     }
 

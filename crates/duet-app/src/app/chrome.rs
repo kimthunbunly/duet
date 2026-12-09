@@ -433,6 +433,21 @@ impl CopaneApp {
         let strip = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), HEADER_H));
         ui.painter().rect_filled(strip, 0.0, c(col::PANEL_BG));
         ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, c(col::DIVIDER)));
+        // The wheel over the tabs switches tabs (copane); sideways scrolling still scrolls them.
+        if ui.rect_contains_pointer(strip) {
+            let dy = ui.input_mut(|i| {
+                let d = i.smooth_scroll_delta.y;
+                i.smooth_scroll_delta.y = 0.0;
+                d
+            });
+            self.tab_wheel += dy;
+            if self.tab_wheel.abs() >= 40.0 {
+                self.buffers.cycle(if self.tab_wheel > 0.0 { -1 } else { 1 });
+                self.tab_wheel = 0.0;
+            }
+        } else {
+            self.tab_wheel = 0.0;
+        }
         egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;

@@ -600,7 +600,7 @@ impl CopaneApp {
         }
     }
 
-    fn caret_to_line(&mut self, line: usize) {
+    pub(super) fn caret_to_line(&mut self, line: usize) {
         if let Some(b) = self.buffers.active_mut() {
             let pos = b.text.line_col_to_pos(line.min(b.text.len_lines().saturating_sub(1)), 0);
             b.text.set_caret(pos);

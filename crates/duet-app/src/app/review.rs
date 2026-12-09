@@ -360,6 +360,14 @@ impl CopaneApp {
         true
     }
 
+    /// A click on an AI change's marker: that change, with its diff shown.
+    pub(super) fn peek_ai_at(&mut self, line: usize) {
+        let hs = self.active_hunks();
+        if let Some(h) = hs.iter().find(|h| line >= h.new_start && line <= h.last_row().max(h.new_start)).cloned() {
+            self.move_to_hunk(&h);
+        }
+    }
+
     fn move_to_hunk(&mut self, h: &Hunk) {
         let Some(b) = self.buffers.active_mut() else { return };
         let row = h.new_start.min(b.text.len_lines().saturating_sub(1));
