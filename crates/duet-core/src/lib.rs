@@ -1,14 +1,18 @@
-//! duet-core: the UI-free logic of copane (config, theme, files, buffers, keymap).
+//! duet-core: the UI-free logic of Duet, ported from copane (config, files, buffers, keymap, AI loop).
 
 pub mod ai;
 pub mod buffers;
 pub mod commands;
 pub mod config;
+pub mod diff;
 pub mod fileio;
 pub mod files;
 pub mod fuzzy;
+pub mod git;
 pub mod icons;
 pub mod keymap;
+pub mod review;
 pub mod text;
 pub mod theme;
 pub mod tree;
+pub mod turns;

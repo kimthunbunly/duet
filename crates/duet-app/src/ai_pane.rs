@@ -45,6 +45,12 @@ pub struct Session {
     last_scan: Instant,
     /// The agent finished or asks something while you were elsewhere.
     attention: Option<StretchEnd>,
+    /// What is being typed into the agent's prompt (for the turn's title).
+    prompt: String,
+    /// When the last prompt was submitted (a turn ends only some time after).
+    submitted_at: Option<Instant>,
+    /// How the latest stretch of output ended, since the prompt.
+    quiet_end: Option<StretchEnd>,
 }
 
 impl Session {
@@ -64,6 +70,8 @@ pub struct PaneOutput {
     pub notice: Option<(String, bool)>,
     pub copy: Option<String>,
     pub run_command: Option<&'static str>,
+    /// An agent went quiet (not on a question): the turn is over.
+    pub turn_end: bool,
 }
 
 struct Cell {
@@ -171,6 +179,9 @@ impl AiPane {
             error: None,
             last_scan: Instant::now(),
             attention: None,
+            prompt: String::new(),
+            submitted_at: None,
+            quiet_end: None,
         });
         self.active = self.sessions.len() - 1;
     }
@@ -252,6 +263,9 @@ impl AiPane {
             t.paste(p);
         }
         if submit {
+            self.sessions[i].submitted_at = Some(Instant::now());
+            self.sessions[i].quiet_end = None;
+            self.sessions[i].prompt.clear();
             self.pending_submit = Some((self.sessions[i].id, Instant::now()));
             self.ctx.request_repaint_after(Duration::from_millis(160));
         }
@@ -299,10 +313,25 @@ impl AiPane {
                     self.ctx.request_repaint_after(Duration::from_millis(ai::QUIET_MS / 2));
                 }
                 let looking = focused && window_focused && i == self.active;
-                if let Some(end) = s.watch.tick(now, || {
+                let end = s.watch.tick(now, || {
                     let rows = t.rows as usize;
                     (0..rows).map(|r| t.screen_row_text(r)).collect::<Vec<_>>().join(" ")
-                }) && end != StretchEnd::Idle
+                });
+                if end.is_some() {
+                    s.quiet_end = end;
+                }
+                // A turn ends when the AI goes quiet (not on a question). The first moments after
+                // Enter don't count: the CLI may not have started answering yet.
+                if let Some(at) = s.submitted_at {
+                    if at.elapsed() < Duration::from_secs(3) || s.watch.pending() {
+                        self.ctx.request_repaint_after(Duration::from_millis(500));
+                    } else if s.quiet_end.is_some_and(|e| e != StretchEnd::Waiting) {
+                        s.submitted_at = None;
+                        out.turn_end = true;
+                    }
+                }
+                if let Some(end) = end
+                    && end != StretchEnd::Idle
                     && !looking
                     && self.config.notify != NotifyMode::Off
                 {
@@ -331,7 +360,9 @@ impl AiPane {
 
     // ---- drawing ----
 
-    pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, events: &[Event]) -> PaneOutput {
+    /// `on_submit` runs when a prompt is submitted to an agent working in the project, before the
+    /// Enter reaches it: the turn's snapshot must come before the AI can touch any file.
+    pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, events: &[Event], on_submit: &mut dyn FnMut(String)) -> PaneOutput {
         let mut out = PaneOutput::default();
         let cell = self.cell();
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
@@ -364,6 +395,27 @@ impl AiPane {
 
         // ---- input ----
         if focused {
+            if matches!(s.kind, Kind::Agent { .. }) && s.cwd == self.root {
+                for ev in events {
+                    match ev {
+                        Event::Text(txt) | Event::Paste(txt) => {
+                            s.prompt.push_str(txt);
+                            if s.prompt.len() > 2000 {
+                                s.prompt = s.prompt.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
+                            }
+                        }
+                        Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                            s.prompt.pop();
+                        }
+                        Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift && !modifiers.alt => {
+                            on_submit(std::mem::take(&mut s.prompt));
+                            s.submitted_at = Some(Instant::now());
+                            s.quiet_end = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for ev in events {
                 if Self::input(t, ev, &mut self.skip_text, &mut out) {
                     s.watch.reset();

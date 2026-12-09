@@ -2,6 +2,8 @@
 //! commands, modals (picker, palette, go to line, confirm). Port of copane's `app/App.tsx`,
 //! `app/workspace.ts`, `keymap/appKeymap.ts` and the matching parts of `keymap/commands.ts`.
 
+mod review;
+
 use crate::ai_pane::AiPane;
 use crate::editor_view::{self, EditorView};
 use crate::keys::key_string;
@@ -65,6 +67,7 @@ enum Modal {
     Palette { query: String, selected: usize },
     GotoLine { text: String },
     Confirm { title: String, body: String, options: Vec<(String, ConfirmAction)> },
+    Turns { selected: usize, rows: Vec<review::TurnRow> },
 }
 
 /// The project file list for Ctrl+P, built on a background thread.
@@ -94,6 +97,9 @@ pub struct CopaneApp {
     allow_close: bool,
     title: String,
     ai: AiPane,
+    rv: review::ReviewState,
+    /// The turns dialog asked once about files edited since: the next undo goes ahead.
+    confirm_turn_undo: bool,
 }
 
 impl CopaneApp {
@@ -105,6 +111,8 @@ impl CopaneApp {
         let ai = AiPane::new(root.clone(), config.ai.clone(), cc.egui_ctx.clone());
         let mut app = Self {
             ai,
+            rv: review::ReviewState::new(&root),
+            confirm_turn_undo: false,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -183,7 +191,7 @@ impl CopaneApp {
             "app.quit" => self.request_quit(ctx),
             "file.save" => self.save_active(),
             "file.saveAll" => {
-                for (p, e) in self.buffers.save_all() {
+                for (p, e) in self.save_all_buffers() {
                     self.notify(format!("{p}: {e}"), NoticeKind::Error);
                 }
             }
@@ -214,7 +222,7 @@ impl CopaneApp {
             "focus.ai" => {
                 self.ai_visible = true;
                 if self.config.editor.save_before_ai {
-                    self.buffers.save_all();
+                    self.save_all_buffers();
                 }
                 self.focus = Focus::Ai;
             }
@@ -292,6 +300,18 @@ impl CopaneApp {
                 self.ai.new_terminal();
                 self.focus = Focus::Ai;
             }
+            "ai.nextChange" => self.goto_ai_change(1),
+            "ai.prevChange" => self.goto_ai_change(-1),
+            "ai.acceptChange" => self.accept_change(),
+            "ai.undoChange" => self.undo_change(),
+            "ai.acceptFile" => self.accept_file(),
+            "ai.undoFile" => self.undo_file(),
+            "ai.acceptAll" => {
+                self.rv.review.accept_all();
+                self.rv.peek = None;
+            }
+            "ai.turns" => self.open_turns(),
+            "ai.reviewChanges" => self.review_changes(),
             "ai.nextAgent" => self.ai.cycle(1),
             "ai.prevAgent" => self.ai.cycle(-1),
             "ai.closeAgent" => self.ai.close_active(),
@@ -371,7 +391,7 @@ impl CopaneApp {
         });
         let ctx = duet_core::ai::format_context(&b.rel_path, range.as_ref().map(|(a, z, t)| (*a, *z, t.as_str())));
         if self.config.editor.save_before_ai {
-            self.buffers.save_all();
+            self.save_all_buffers();
         }
         self.ai_visible = true;
         let mut typed = ctx.reference;
@@ -383,6 +403,9 @@ impl CopaneApp {
             }
         }
         if self.ai.send_to_agent(&typed, pasted.as_deref(), instruction.is_some()) {
+            if let Some(i) = instruction {
+                self.rv.turns.begin(i);
+            }
             self.focus = Focus::Ai;
         } else {
             self.notify("The AI terminal is not running", NoticeKind::Warn);
@@ -391,7 +414,7 @@ impl CopaneApp {
 
     fn save_active(&mut self) {
         let Some(id) = self.buffers.active_id() else { return };
-        match self.buffers.save(id) {
+        match self.save_buffer(id) {
             Ok(()) => {
                 // Our own write: the watcher's event finds the same hash and does nothing.
             }
@@ -437,13 +460,13 @@ impl CopaneApp {
     fn confirm(&mut self, action: ConfirmAction, ctx: &egui::Context) {
         self.modal = None;
         match action {
-            ConfirmAction::SaveClose(id) => match self.buffers.save(id) {
+            ConfirmAction::SaveClose(id) => match self.save_buffer(id) {
                 Ok(()) => self.buffers.close(id),
                 Err(e) => self.notify(e.to_string(), NoticeKind::Error),
             },
             ConfirmAction::DiscardClose(id) => self.buffers.close(id),
             ConfirmAction::SaveAllQuit => {
-                let errs = self.buffers.save_all();
+                let errs = self.save_all_buffers();
                 if let Some((p, e)) = errs.into_iter().next() {
                     self.notify(format!("{p}: {e}"), NoticeKind::Error);
                 } else {
@@ -476,6 +499,9 @@ impl CopaneApp {
         self.forget_file_list();
         self.ai.shutdown();
         self.ai = AiPane::new(root.clone(), self.config.ai.clone(), ctx.clone());
+        let old = self.root.clone();
+        self.rv.save_now(&old);
+        self.rv = review::ReviewState::new(&root);
         self.root = root;
         self.focus = Focus::Tree;
     }
@@ -603,10 +629,17 @@ impl CopaneApp {
         if self.tree.on_fs_changes(&paths) {
             self.forget_file_list();
         }
+        self.record_turn_changes(&paths);
         let mut reloaded = vec![];
         for p in &paths {
+            let before = self.buffers.by_path(p).map(|b| (b.id, b.text.text()));
             match self.buffers.handle_disk_change(p) {
-                DiskChange::Reloaded => reloaded.push(p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                DiskChange::Reloaded => {
+                    if let Some((id, old)) = before {
+                        self.flash_reload(id, &old);
+                    }
+                    reloaded.push(p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                }
                 DiskChange::Conflict => {
                     let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.notify(format!("{name} changed on disk while you were editing it: Ctrl+R takes the disk version, saving keeps yours"), NoticeKind::Warn);
@@ -621,11 +654,13 @@ impl CopaneApp {
         if !reloaded.is_empty() {
             self.notify(format!("Reloaded {}", reloaded.join(", ")), NoticeKind::Info);
         }
+        self.update_review(&paths);
     }
 
     // ---- drawing ----
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut review_clicked = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(6.0);
             if let Some((k, _)) = &self.pending_chord {
@@ -642,6 +677,13 @@ impl CopaneApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
+                let n = self.rv.review.len();
+                if n > 0 {
+                    let label = format!("{}  {n} file{} to review", review::AI_MARK, if n == 1 { "" } else { "s" });
+                    if ui.add(egui::Label::new(RichText::new(label).color(c(col::AI_EDIT))).sense(Sense::click())).clicked() {
+                        review_clicked = true;
+                    }
+                }
                 if let Some(b) = self.buffers.active() {
                     let (line, colx) = b.text.pos_to_line_col(b.text.primary().head);
                     let sel: usize = b.text.selections.iter().map(|s| s.end() - s.start()).sum();
@@ -658,6 +700,9 @@ impl CopaneApp {
                 }
             });
         });
+        if review_clicked {
+            self.run("ai.nextChange", ui.ctx());
+        }
     }
 
     fn tree_panel(&mut self, ui: &mut egui::Ui) {
@@ -667,6 +712,7 @@ impl CopaneApp {
         let style = self.config.tree.icons;
         let selected = self.tree.selected.clone();
         let rows = self.tree.rows().to_vec();
+        let editing = self.rv.turns.editing();
         let mut clicked: Option<(usize, bool)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
             for i in range {
@@ -700,6 +746,9 @@ impl CopaneApp {
                     c(col::TEXT)
                 };
                 ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, &r.entry.name, font, color);
+                if let Some((mark, mc)) = self.tree_mark(&r.entry.path, r.entry.is_dir, &editing) {
+                    ui.painter().text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, mark, FontId::proportional(12.0), mc);
+                }
                 if resp.clicked() {
                     clicked = Some((i, false));
                 }
@@ -804,9 +853,12 @@ impl CopaneApp {
                 });
             });
         }
+        self.review_bar(ui);
         let cfg = self.config.editor.clone();
+        let decor = self.decorations();
+        let reveal = std::mem::take(&mut self.rv.reveal);
         let Some(b) = self.buffers.active_mut() else { return };
-        let out = EditorView { cfg: &cfg, focused }.show(ui, b, events);
+        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal }.show(ui, b, events);
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -817,17 +869,27 @@ impl CopaneApp {
 
     fn ai_panel(&mut self, ui: &mut egui::Ui, events: &[Event]) {
         let focused = self.focus == Focus::Ai && self.modal.is_none();
-        let out = self.ai.show(ui, focused, events);
+        let turns = &mut self.rv.turns;
+        let out = self.ai.show(ui, focused, events, &mut |prompt| turns.begin(&prompt));
         if out.clicked {
             self.focus = Focus::Ai;
             if self.config.editor.save_before_ai {
-                self.buffers.save_all();
+                self.save_all_buffers();
             }
         }
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
-        if let Some((msg, warn)) = out.notice {
+        if out.turn_end {
+            self.rv.turns.end();
+            self.rv.review.take(&self.rv.turns);
+        }
+        if let Some((mut msg, warn)) = out.notice {
+            // Changes waiting for review: say so, with the key that starts it from anywhere.
+            let n = self.rv.review.len();
+            if msg.ends_with(" finished") && n > 0 {
+                msg.push_str(&format!(" · {n} file{} to review ({})", if n == 1 { "" } else { "s" }, self.keymap.shortcut_for("ai.nextChange").unwrap_or_default()));
+            }
             self.notify(msg, if warn { NoticeKind::Warn } else { NoticeKind::Info });
         }
         if let Some((path, line, col)) = out.open_file {
@@ -932,6 +994,11 @@ impl CopaneApp {
                                     b.scroll.1 = (line as f32 - 10.0).max(0.0) * lh;
                                 }
                             }
+                            close = true;
+                        }
+                    }
+                    Modal::Turns { selected, rows } => {
+                        if self.turns_ui(ui, selected, rows, up, down, enter) {
                             close = true;
                         }
                     }
@@ -1067,6 +1134,12 @@ impl eframe::App for CopaneApp {
             self.request_quit(&ctx);
         }
         self.handle_fs_changes();
+        self.review_tick(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
+            let root = self.root.clone();
+            self.rv.save_now(&root);
+            self.ai.shutdown();
+        }
         if let Some(n) = &self.notice
             && n.at.elapsed() > Duration::from_secs(if n.kind == NoticeKind::Info { 4 } else { 10 })
         {
@@ -1086,7 +1159,7 @@ impl eframe::App for CopaneApp {
             self.tree_keys(&events);
         }
         let (editor_events, ai_events) = match self.focus {
-            Focus::Editor => (events, vec![]),
+            Focus::Editor => (self.peek_keys(events, &ctx), vec![]),
             Focus::Ai => (vec![], events),
             Focus::Tree => (vec![], vec![]),
         };

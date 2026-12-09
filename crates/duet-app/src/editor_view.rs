@@ -74,9 +74,30 @@ impl Metrics {
 
 const CLOSERS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
 
+/// What is drawn over the text besides the buffer: AI change marks, the reload flash, the peek.
+#[derive(Default)]
+pub struct Decorations {
+    /// Unreviewed AI changes: (first line, line count); 0 lines marks a deletion.
+    pub ai: Vec<(usize, usize)>,
+    /// Lines just reloaded from disk, and how strongly to show them (1 → 0 as it fades).
+    pub flash: Vec<(usize, usize)>,
+    pub flash_alpha: f32,
+    /// Under line `after`: the lines an AI change replaced, with a hint.
+    pub peek: Option<Peek>,
+}
+
+pub struct Peek {
+    pub after: usize,
+    pub removed: Vec<String>,
+    pub title: String,
+}
+
 pub struct EditorView<'a> {
     pub cfg: &'a EditorConfig,
     pub focused: bool,
+    pub decor: &'a Decorations,
+    /// The caret was moved by a command: scroll it to the middle of the view.
+    pub reveal: bool,
 }
 
 impl EditorView<'_> {
@@ -157,6 +178,13 @@ impl EditorView<'_> {
 
         // ---- scroll bounds and caret visibility ----
         let max_y = ((lines as f32) * m.line_h - m.line_h).max(0.0);
+        if self.reveal {
+            let (line, _) = buf.text.pos_to_line_col(buf.text.primary().head);
+            let y = line as f32 * m.line_h;
+            if y < buf.scroll.1 || y + m.line_h * 3.0 > buf.scroll.1 + rect.height() {
+                buf.scroll.1 = y - rect.height() / 3.0;
+            }
+        }
         if moved {
             let (line, col) = buf.text.pos_to_line_col(buf.text.primary().head);
             let y = line as f32 * m.line_h;
@@ -224,6 +252,18 @@ impl EditorView<'_> {
                     g += TAB;
                 }
             }
+            // Reload flash, and the AI change marker in the gutter.
+            if self.decor.flash_alpha > 0.0 && self.decor.flash.iter().any(|&(a, n)| line >= a && line < a + n) {
+                let fl = c(col::RELOAD_BG).gamma_multiply(self.decor.flash_alpha);
+                text_painter.rect_filled(Rect::from_min_size(pos2(text_left, y), vec2(text_rect.width(), m.line_h)), 0.0, fl);
+            }
+            for &(a, n) in &self.decor.ai {
+                if n == 0 && line == a {
+                    painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 1.0, y - 1.0), vec2(6.0, 2.0)), 0.0, c(col::AI_EDIT));
+                } else if line >= a && line < a + n {
+                    painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(3.0, m.line_h)), 0.0, c(col::AI_EDIT));
+                }
+            }
             // Text.
             let ty = y + (m.line_h - m.font.size) / 2.0 - 1.0;
             text_painter.text(pos2(text_left - buf.scroll.0, ty), egui::Align2::LEFT_TOP, expand_tabs(&text), m.font.clone(), c(col::TEXT));
@@ -262,6 +302,27 @@ impl EditorView<'_> {
                 ui.output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect, cursor_rect, should_interrupt_composition: false });
                 });
+            }
+        }
+        // The peek: what an AI change replaced, under its last line.
+        if let Some(pk) = &self.decor.peek
+            && pk.after + 1 >= first
+        {
+            let y = y0 + (pk.after + 1 - first) as f32 * m.line_h;
+            let shown = pk.removed.len().min(12);
+            let h = (shown as f32 + 1.6) * m.line_h + if shown == 0 { m.line_h * 0.2 } else { 0.0 };
+            let r = Rect::from_min_size(pos2(text_left + 4.0, y + 2.0), vec2(text_rect.width() - 16.0, h));
+            painter.rect_filled(r, 4.0, c(col::PANEL_BG));
+            painter.rect_stroke(r, 4.0, Stroke::new(1.0, c(col::AI_EDIT)), egui::StrokeKind::Inside);
+            painter.text(pos2(r.left() + 10.0, r.top() + 4.0), egui::Align2::LEFT_TOP, &pk.title, FontId::proportional(12.0), c(col::AI_EDIT));
+            let body = painter.with_clip_rect(r.shrink(2.0));
+            for (i, l) in pk.removed.iter().take(shown).enumerate() {
+                let ly = r.top() + (i as f32 + 1.2) * m.line_h;
+                body.rect_filled(Rect::from_min_size(pos2(r.left() + 2.0, ly), vec2(r.width() - 4.0, m.line_h)), 0.0, c(col::DIFF_REMOVED_BG));
+                body.text(pos2(r.left() + 10.0, ly + (m.line_h - m.font.size) / 2.0 - 1.0), egui::Align2::LEFT_TOP, format!("- {}", expand_tabs(l)), m.font.clone(), c(col::TEXT));
+            }
+            if pk.removed.len() > shown {
+                body.text(pos2(r.right() - 10.0, r.bottom() - 4.0), egui::Align2::RIGHT_BOTTOM, format!("…{} more", pk.removed.len() - shown), FontId::proportional(11.0), c(col::DIM));
             }
         }
         // Vertical scrollbar thumb.

@@ -79,11 +79,18 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
   (notice + system notification), ⌘/Alt-click links, exited programs restart on Enter.
 - Deferred: agents in git worktrees + merge modal (→ phase 6), restoring tabs after a restart (→ phase 8).
 
-### Phase 5: AI review loop (port of `ai/turns.ts`, `ai/review.ts`, `askAi.ts`, watcher flow)
+### Phase 5: AI review loop (port of `ai/turns.ts`, `ai/review.ts`, `askAi.ts`, watcher flow) ✅
 - File watcher → reload clean buffers (undoable), flash changed lines, conflict for dirty ones.
 - Unreviewed AI changes: gutter marks, review bar, Alt+N / Alt+P, accept / undo per change / file / all.
 - Turns (Ctrl+Alt+Z): files per prompt with +/− counts, undo a turn / file / change.
 - Fix problems (Ctrl+K F), review changes (Ctrl+K D), fix terminal error (Ctrl+K E).
+
+Done: `duet-core` diff (hunks via `similar`), git (snapshot, show_at, untracked, review diff),
+turns (git-stash snapshot taken before Enter reaches the agent, own-write tracking, undo
+turn/file/hunk), review (bases, persisted to `~/.local/state/duet/review/`); app: review bar,
+violet gutter marks, Alt+N / Ctrl+Alt+V peek with a accept / r undo / ↑↓, accept/undo file/all,
+tree marks, reload flash, turns dialog, Ctrl+K D. Deferred: Ctrl+K F (needs LSP, phase 7);
+undo of a single change from the turns dialog (the peek does that per file).
 
 ### Phase 6: git (port of `git/`, `files/gitStatus.ts`)
 - Status in tree + gutter change markers, source control panel (stage / unstage hunks, commit, push,
