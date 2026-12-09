@@ -47,4 +47,4 @@ jobs:
       - run: cargo build --release -p duet-app
       # Ignored perf_* tests in duet-app (release build: timings are meaningless in debug).
       - name: Perf tests
-        run: cargo test --release -p duet-app -- --ignored perf
+        run: cargo test --release --workspace -- --ignored perf --nocapture

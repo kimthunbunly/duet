@@ -4,7 +4,6 @@
 
 use duet_core::text::{EditKind, Selection, TextBuffer};
 
-const INDENT: &str = "    ";
 
 /// Line ranges (first, last) covered by the selections, merged.
 fn line_blocks(t: &TextBuffer) -> Vec<(usize, usize)> {
@@ -61,18 +60,20 @@ fn rewrite_lines(t: &mut TextBuffer, first: usize, last: usize, f: impl Fn(&[Str
 }
 
 fn indent_lines(t: &mut TextBuffer, outdent: bool) {
+    let unit = t.indent.text();
+    let width = t.indent.width;
     for (a, b) in line_blocks(t).into_iter().rev() {
         let sels: Vec<((usize, usize), (usize, usize))> = t.selections.iter().map(|s| (t.pos_to_line_col(s.anchor), t.pos_to_line_col(s.head))).collect();
         let deltas: Vec<isize> = (a..=b)
             .map(|l| {
                 let line = t.line(l);
                 if outdent {
-                    let n = line.chars().take(INDENT.len()).take_while(|c| *c == ' ').count();
+                    let n = line.chars().take(width).take_while(|c| *c == ' ').count();
                     if n == 0 && line.starts_with('\t') { -1 } else { -(n as isize) }
                 } else if line.is_empty() {
                     0
                 } else {
-                    INDENT.len() as isize
+                    unit.chars().count() as isize
                 }
             })
             .collect();
@@ -83,7 +84,7 @@ fn indent_lines(t: &mut TextBuffer, outdent: bool) {
             .map(|(l, d)| {
                 let line = t.line(l);
                 if *d > 0 {
-                    format!("{INDENT}{line}")
+                    format!("{unit}{line}")
                 } else {
                     line.chars().skip((-d) as usize).collect()
                 }
@@ -109,14 +110,17 @@ pub fn run(t: &mut TextBuffer, id: &str, comment: &str) {
     match id {
         "edit.indent" => {
             // Tab with a plain caret inserts spaces to the next stop; with a selection, indents lines.
-            if t.selections.iter().all(|s| s.is_empty()) {
+            if t.selections.iter().all(|s| s.is_empty()) && t.indent.tabs {
+                t.edit_selections(EditKind::Other, |_, _| "\t".to_string());
+            } else if t.selections.iter().all(|s| s.is_empty()) {
+                let w = t.indent.width;
                 let pads: Vec<usize> = t
                     .selections
                     .iter()
                     .map(|s| {
                         let (l, c) = t.pos_to_line_col(s.head);
                         let v = crate::editor_view::visual_col(&t.line(l), c);
-                        INDENT.len() - v % INDENT.len()
+                        w - v % w
                     })
                     .collect();
                 t.edit_selections(EditKind::Other, |i, _| " ".repeat(pads[i]));
@@ -294,7 +298,7 @@ mod tests {
         run(&mut t, "edit.toggleComment", "//");
         assert_eq!(t.text(), "  x\n  y\n");
         run(&mut t, "edit.indentLine", "//");
-        assert_eq!(t.text(), "      x\n      y\n");
+        assert_eq!(t.text(), "    x\n    y\n"); // the file indents by 2
         run(&mut t, "edit.outdent", "//");
         assert_eq!(t.text(), "  x\n  y\n");
         let mut t = buf("a\nb\nc", 1);

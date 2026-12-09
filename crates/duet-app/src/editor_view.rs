@@ -836,7 +836,7 @@ impl EditorView<'_> {
                             let lead = t.first_non_blank(line);
                             let text = t.line(line);
                             if col > 0 && col <= lead && text.chars().take(col).all(|c| c == ' ') {
-                                let rem = (col - 1) % TAB + 1;
+                                let rem = (col - 1) % t.indent.width.max(1) + 1;
                                 s.head - rem
                             } else {
                                 s.head.saturating_sub(1)
@@ -864,6 +864,7 @@ impl EditorView<'_> {
                 t.edit_selections(EditKind::Delete, |_, _| String::new());
             }
             Key::Enter => {
+                let unit = t.indent.text();
                 let indents: Vec<String> = t
                     .selections
                     .iter()
@@ -876,7 +877,7 @@ impl EditorView<'_> {
                         let lead: String = text.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
                         let before = text.chars().take(col).collect::<String>();
                         let opens = before.trim_end().ends_with(['{', '[', '(', ':']);
-                        if opens { format!("{lead}{}", if lead.contains('\t') { "\t".to_string() } else { " ".repeat(TAB) }) } else { lead }
+                        if opens { format!("{lead}{unit}") } else { lead }
                     })
                     .collect();
                 // Between brackets: put the closer on its own line.
@@ -891,7 +892,7 @@ impl EditorView<'_> {
                 t.break_undo_group();
                 t.edit_selections(EditKind::Other, |i, _| {
                     if splits[i] && self.cfg.auto_indent {
-                        let outer = indents[i].strip_suffix(&" ".repeat(TAB)).or(indents[i].strip_suffix('\t')).unwrap_or("");
+                        let outer = indents[i].strip_suffix(unit.as_str()).unwrap_or("");
                         format!("\n{}\n{}", indents[i], outer)
                     } else {
                         format!("\n{}", indents[i])

@@ -5,8 +5,10 @@
 mod ai_pane;
 mod app;
 mod editor_view;
+mod image_view;
 mod keys;
 mod line_ops;
+mod markdown_view;
 mod style;
 mod watcher;
 mod welcome;

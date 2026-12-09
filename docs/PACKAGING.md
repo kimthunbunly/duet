@@ -68,7 +68,7 @@ and `iconutil`.
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests, on macOS (arm64),
 Ubuntu and Windows: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
 --workspace`, `cargo build --release -p duet-app`, and the ignored perf tests
-(`cargo test --release -p duet-app -- --ignored perf`). `cargo fmt` is not checked.
+(`cargo test --release --workspace -- --ignored perf --nocapture`). `cargo fmt` is not checked.
 
 ## Releases
 

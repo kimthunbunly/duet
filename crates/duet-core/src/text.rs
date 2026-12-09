@@ -63,11 +63,13 @@ pub struct TextBuffer {
     pub goal_col: Option<usize>,
     /// Bumped on every content change.
     pub version: u64,
+    /// One level of indentation, detected from the text it was opened with.
+    pub indent: crate::indent::IndentUnit,
 }
 
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
-        Self { rope: Rope::from_str(text), selections: vec![Selection::caret(0)], undo: vec![], redo: vec![], goal_col: None, version: 0 }
+        Self { rope: Rope::from_str(text), selections: vec![Selection::caret(0)], undo: vec![], redo: vec![], goal_col: None, version: 0, indent: crate::indent::IndentUnit::detect(text) }
     }
 
     pub fn rope(&self) -> &Rope {
