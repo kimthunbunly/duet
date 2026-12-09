@@ -265,25 +265,31 @@ impl BufferStore {
         }
     }
 
-    /// Closes a tab (no questions: the caller asks about unsaved changes). The tab to its left
-    /// (or right) becomes active, as in VS Code.
+    /// Closes a tab (no questions: the caller asks about unsaved changes). The tab to its right
+    /// (or left) becomes active, as in copane.
     pub fn close(&mut self, id: BufferId) {
         let Some(i) = self.buffers.iter().position(|b| b.id == id) else { return };
         let b = self.buffers.remove(i);
         self.closed.retain(|p| *p != b.path);
         self.closed.push(b.path);
-        if self.closed.len() > 30 {
+        if self.closed.len() > 50 {
             self.closed.remove(0);
         }
         if self.active == Some(id) {
-            let next = self.buffers.get(i.saturating_sub(1)).or(self.buffers.first()).map(|b| b.id);
+            // The tab to its right, else to its left (copane).
+            let next = self.buffers.get(i).or(i.checked_sub(1).and_then(|j| self.buffers.get(j))).map(|b| b.id);
             self.set_active(next);
         }
     }
 
+    /// The last closed tab that isn't open again. `None`: nothing to reopen.
     pub fn reopen_closed(&mut self) -> Option<Result<BufferId, FileError>> {
-        let p = self.closed.pop()?;
-        Some(self.open(&p))
+        loop {
+            let p = self.closed.pop()?;
+            if !self.buffers.iter().any(|b| b.path == p) {
+                return Some(self.open(&p));
+            }
+        }
     }
 
     /// Next / previous tab, wrapping.

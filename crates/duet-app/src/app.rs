@@ -395,11 +395,11 @@ impl CopaneApp {
             }
             "buffer.next" => self.buffers.cycle(1),
             "buffer.prev" => self.buffers.cycle(-1),
-            "buffer.reopenClosed" => {
-                if let Some(Err(e)) = self.buffers.reopen_closed() {
-                    self.notify(e.to_string(), NoticeKind::Error);
-                }
-            }
+            "buffer.reopenClosed" => match self.buffers.reopen_closed() {
+                None => self.notify("No closed tabs to reopen", NoticeKind::Info),
+                Some(Err(e)) => self.notify(format!("Could not reopen: {e}"), NoticeKind::Error),
+                Some(Ok(_)) => self.focus = Focus::Editor,
+            },
             "buffer.reloadFromDisk" => {
                 if let Some(id) = self.buffers.active_id() {
                     let gone = self.buffers.active().is_some_and(|b| !b.path.exists());
@@ -527,7 +527,15 @@ impl CopaneApp {
                 let n = t.len_chars();
                 t.selections = vec![duet_core::text::Selection { anchor: 0, head: n }];
             }
-            "edit.copy" => ctx.copy_text(editor_view::copy_text(t)),
+            "edit.copy" => {
+                let text = editor_view::copy_text(t);
+                if text.is_empty() {
+                    return;
+                }
+                let what = if t.selections.iter().all(|s| s.is_empty()) { "line".to_string() } else { format!("{} chars", text.chars().count()) };
+                ctx.copy_text(text);
+                self.notify(format!("Copied {what}"), NoticeKind::Info);
+            }
             "edit.cut" => {
                 ctx.copy_text(editor_view::copy_text(t));
                 editor_view::cut(t);
