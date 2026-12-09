@@ -65,6 +65,16 @@ fn q(name: &str) -> (&'static str, Option<&'static str>) {
         "yaml" => (hl!("yaml"), None),
         "markdown" => (hl!("markdown"), Some(include_str!("../queries/markdown/injections.scm"))),
         "markdown_inline" => (hl!("markdown_inline"), None),
+        // From the grammars' own repositories (copane gets these from nvim-treesitter).
+        // The SCSS grammar extends CSS's; its query only adds SCSS's own (as nvim's `inherits: css`).
+        "scss" => (concat!(include_str!("../queries/css/highlights.scm"), "\n", include_str!("../queries/scss/highlights.scm")), None),
+        "zig" => (hl!("zig"), None),
+        "sql" => (hl!("sql"), None),
+        "dockerfile" => (hl!("dockerfile"), None),
+        "nginx" => (hl!("nginx"), None),
+        "vue" => (hl!("vue"), Some(include_str!("../queries/vue/injections.scm"))),
+        "svelte" => (concat!(include_str!("../queries/html/highlights.scm"), "\n", include_str!("../queries/svelte/highlights.scm")), Some(include_str!("../queries/svelte/injections.scm"))),
+        "astro" => (hl!("astro"), Some(include_str!("../queries/astro/injections.scm"))),
         _ => ("", None),
     }
 }
@@ -87,6 +97,12 @@ fn bundled(name: &str) -> &'static str {
         "yaml" => tree_sitter_yaml::HIGHLIGHTS_QUERY,
         "markdown" => tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
         "markdown_inline" => tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
+        "scss" => tree_sitter_scss::HIGHLIGHTS_QUERY,
+        "zig" => tree_sitter_zig::HIGHLIGHTS_QUERY,
+        "sql" => tree_sitter_sequel::HIGHLIGHTS_QUERY,
+        "vue" => tree_sitter_vue_updated::HIGHLIGHTS_QUERY,
+        "svelte" => tree_sitter_svelte_ng::HIGHLIGHTS_QUERY,
+        "astro" => tree_sitter_astro_next::HIGHLIGHTS_QUERY,
         _ => "",
     }
 }
@@ -109,6 +125,14 @@ fn language(name: &str) -> Option<Language> {
         "yaml" => tree_sitter_yaml::LANGUAGE.into(),
         "markdown" => tree_sitter_md::LANGUAGE.into(),
         "markdown_inline" => tree_sitter_md::INLINE_LANGUAGE.into(),
+        "scss" => tree_sitter_scss::language(),
+        "zig" => tree_sitter_zig::LANGUAGE.into(),
+        "sql" => tree_sitter_sequel::LANGUAGE.into(),
+        "dockerfile" => tree_sitter_dockerfile_updated::language(),
+        "nginx" => tree_sitter_nginx::LANGUAGE.into(),
+        "vue" => tree_sitter_vue_updated::language(),
+        "svelte" => tree_sitter_svelte_ng::LANGUAGE.into(),
+        "astro" => tree_sitter_astro_next::LANGUAGE.into(),
         _ => return None,
     })
 }
@@ -133,8 +157,18 @@ pub fn language_for(file_name: &str) -> Option<&'static str> {
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
         "md" | "markdown" | "mdx" => "markdown",
+        "scss" | "sass" => "scss",
+        "zig" | "zon" => "zig",
+        "sql" => "sql",
+        "dockerfile" | "containerfile" => "dockerfile",
+        "nginx" => "nginx",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
+        _ if lower.starts_with("dockerfile") || lower.starts_with("containerfile") => "dockerfile",
         _ => match lower.as_str() {
             ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".envrc" => "bash",
+            "nginx.conf" => "nginx",
             "cargo.lock" => "toml",
             _ => return None,
         },
@@ -162,6 +196,14 @@ fn language_alias(name: &str) -> Option<&'static str> {
         "yaml" | "yml" => "yaml",
         "markdown" | "md" => "markdown",
         "markdown_inline" => "markdown_inline",
+        "scss" | "sass" | "postcss" | "less" => "scss",
+        "zig" => "zig",
+        "sql" | "postgresql" | "mysql" | "sqlite" => "sql",
+        "dockerfile" | "docker" => "dockerfile",
+        "nginx" => "nginx",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
         _ => return None,
     })
 }
@@ -446,7 +488,7 @@ impl Service {
 mod tests {
     use super::*;
 
-    const ALL: &[&str] = &["rust", "python", "javascript", "typescript", "tsx", "go", "c", "cpp", "json", "css", "html", "bash", "toml", "yaml", "markdown", "markdown_inline"];
+    const ALL: &[&str] = &["rust", "python", "javascript", "typescript", "tsx", "go", "c", "cpp", "json", "css", "html", "bash", "toml", "yaml", "markdown", "markdown_inline", "scss", "zig", "sql", "dockerfile", "nginx", "vue", "svelte", "astro"];
 
     #[test]
     fn copane_queries_compile() {
@@ -507,6 +549,25 @@ mod tests {
                 let parts: Vec<String> = l[i].iter().map(|s| format!("{}={}", &line[s.start as usize..s.end as usize], s.capture)).collect();
                 println!("  {}", parts.join("  "));
             }
+        }
+    }
+
+    #[test]
+    fn extra_grammars() {
+        for (file, src, needle) in [
+            ("a.scss", "$c: red;\n.a { color: $c; }", "color"),
+            ("a.zig", "const std = @import(\"std\");\npub fn main() void {}", "fn"),
+            ("a.sql", "SELECT id FROM users WHERE id = 1;", "SELECT"),
+            ("Dockerfile", "FROM rust:1\nRUN cargo build", "FROM"),
+            ("nginx.conf", "server {\n  listen 80;\n}", "listen"),
+            ("a.vue", "<template><div/></template>\n<script>let x = 1</script>", "let"),
+            ("a.svelte", "<script>let x = 1</script>\n<p>{x}</p>", "let"),
+            ("a.astro", "---\nconst x = 1\n---\n<p>{x}</p>", "p"),
+        ] {
+            let lang = language_for(file).unwrap_or_else(|| panic!("{file}: no language"));
+            let l = highlight(lang, src).unwrap_or_else(|| panic!("{file}: no highlight"));
+            let line = src.split('\n').position(|t| t.contains(needle)).unwrap();
+            assert!(cap_at(&l, line, src, needle).is_some(), "{file}: {needle} not highlighted: {:?}", l[line]);
         }
     }
 
