@@ -452,9 +452,21 @@ impl CopaneApp {
             "nav.forward" => self.nav_forward(),
             "markdown.togglePreviewSide" => self.toggle_preview_side(),
             "app.help" => self.modal = Some(Modal::Help),
-            "ai.newAgent" | "ai.run" => {
+            "ai.newAgent" => {
                 self.ai_visible = true;
                 self.ai.open_menu();
+            }
+            "ai.run" => match self.ai.open_run() {
+                Ok(()) => self.ai_visible = true,
+                Err(e) => self.notify(e, NoticeKind::Warn),
+            },
+            "app.reportProblem" => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let facts = duet_core::ai::report_context(env!("CARGO_PKG_VERSION"), &self.config.ai.command, &self.root.to_string_lossy(), &home);
+                self.ask_ai("", &duet_core::ai::report_prompt(&facts));
+                if self.focus == Focus::Ai {
+                    self.notify("Add what went wrong, then Enter: the AI drafts the issue and asks before posting", NoticeKind::Info);
+                }
             }
             "ai.newTerminal" => {
                 self.ai_visible = true;

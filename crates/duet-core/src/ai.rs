@@ -390,6 +390,46 @@ pub fn claude_args(args: &[String], id: &str) -> Vec<String> {
     v
 }
 
+/// Where "Report a problem" files issues.
+pub const ISSUE_REPO: &str = "kimthunbunly/duet";
+
+/// Paths that say who and where you are become `<project>` and `~`.
+pub fn shorten_paths(text: &str, root: &str, home: &str) -> String {
+    let swap = |s: String, from: &str, to: &str| if from.is_empty() || from == "/" { s } else { s.replace(from, to) };
+    swap(swap(text.to_string(), root, "<project>"), home, "~")
+}
+
+/// The facts for a problem report, as plain lines (copane's `reportContext`).
+pub fn report_context(version: &str, ai_command: &str, root: &str, home: &str) -> String {
+    let lines = [
+        format!("Duet {version}"),
+        format!("OS: {} {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!("AI command: {ai_command}"),
+    ];
+    shorten_paths(&lines.join("\n"), root, home)
+}
+
+/// The instructions for the agent around the facts: it drafts an issue and posts only after an
+/// explicit yes (copane's `reportPrompt`).
+pub fn report_prompt(context: &str) -> String {
+    let r = ISSUE_REPO;
+    [
+        format!("I want to report a problem with Duet (the editor this pane runs in) at https://github.com/{r}. Please:"),
+        "1. If I haven't said what went wrong and how to make it happen, ask me first.".into(),
+        format!("2. Search existing issues (gh issue list --repo {r} --state all --search \"<keywords>\"). If one matches, show it and offer to add a comment there instead of opening a new issue."),
+        "3. Write a short issue: a title, what happened, steps to reproduce, what I expected, and the facts below.".into(),
+        format!("4. Show me the whole draft and wait for my explicit yes before running gh issue create --repo {r} --title \"...\" --body-file <file>. Never post without that yes."),
+        format!("5. If gh is missing or not logged in, give me a https://github.com/{r}/issues/new?title=...&body=... link (URL-encoded) to open instead."),
+        "6. Don't include file contents, secrets or anything else private; paths are already shortened.".into(),
+        String::new(),
+        "Facts:".into(),
+        context.to_string(),
+        String::new(),
+        "What went wrong: ".into(),
+    ]
+    .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +538,14 @@ mod tests {
         assert!(new_claude_session("claude", &[]).is_some());
         assert!(new_claude_session("/usr/bin/claude", &["--continue".into()]).is_none());
         assert!(new_claude_session("codex", &[]).is_none());
+    }
+
+    #[test]
+    fn report() {
+        assert_eq!(shorten_paths("/home/me/p/x and /home/me/y", "/home/me/p", "/home/me"), "<project>/x and ~/y");
+        let c = report_context("1.0", "/home/me/bin/claude", "/home/me/p", "/home/me");
+        assert!(c.contains("AI command: ~/bin/claude") && c.starts_with("Duet 1.0"));
+        let p = report_prompt(&c);
+        assert!(p.contains("explicit yes") && p.ends_with("What went wrong: "));
     }
 }

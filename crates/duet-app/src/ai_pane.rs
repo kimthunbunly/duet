@@ -116,6 +116,8 @@ pub struct AiPane {
     config: AiConfig,
     services: Option<Vec<Service>>,
     pub menu_open: bool,
+    /// The menu lists just the dev servers (Terminal: run a dev server).
+    run_only: bool,
     /// The row the keyboard is on in the "+" menu.
     menu_sel: usize,
     /// Option+key was sent as Meta: drop the character macOS types for it.
@@ -155,7 +157,7 @@ impl AiPane {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
         let repo = duet_core::git::GitRepo::discover(&root);
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -1082,7 +1084,7 @@ impl AiPane {
         let base = |cmd: &str| Path::new(cmd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| cmd.to_string());
         let mut choices: Vec<(String, String, Vec<String>)> = vec![(base(&self.config.command), self.config.command.clone(), self.config.args.clone())];
         choices.extend(self.config.agents.iter().map(|a| (a.name.clone(), a.command.clone(), a.args.clone())));
-        for (i, (name, cmd, args)) in choices.iter().enumerate() {
+        for (i, (name, cmd, args)) in choices.iter().enumerate().filter(|_| !self.run_only) {
             let label = if i == 0 { display_name(cmd) } else { name.clone() };
             let hint = if i == 0 { keys("ctrl+alt+n") } else { String::new() };
             items.push(("AGENTS", icon::ROBOT, label, agent_detail(cmd, args), hint, false, Action::Agent(cmd.clone(), args.clone())));
@@ -1093,13 +1095,15 @@ impl AiPane {
         }
         // Worktrees left from before (their tab closed, or Duet restarted): open one again.
         let names: Vec<&str> = choices.iter().map(|c| c.0.as_str()).collect();
-        for l in self.leftovers.clone() {
+        for l in if self.run_only { vec![] } else { self.leftovers.clone() } {
             let (name, cmd, args) = &choices[duet_core::worktree::resume_choice(&l.slug, &names)];
             let label = duet_core::worktree::msg::resume(name, &l.branch);
             let action = Action::Resume { name: name.clone(), command: cmd.clone(), args: duet_core::worktree::resume_args(cmd, args), leftover: l.clone() };
             items.push(("AGENTS", icon::HISTORY, label, l.path.display().to_string(), String::new(), false, action));
         }
-        items.push(("TERMINAL", icon::TERMINAL, "New terminal".into(), String::new(), keys("alt+`"), false, Action::Terminal));
+        if !self.run_only {
+            items.push(("TERMINAL", icon::TERMINAL, "New terminal".into(), String::new(), keys("alt+`"), false, Action::Terminal));
+        }
         for s in self.services.clone().unwrap_or_default() {
             let running = self.sessions.iter().any(|o| matches!(&o.kind, Kind::Service { command } if *command == s.command) && o.cwd == s.cwd);
             items.push(("DEV SERVERS", icon::PLAY, s.name.clone(), s.command.clone(), String::new(), running, Action::Service(s)));
@@ -1283,7 +1287,21 @@ impl AiPane {
         self.repo.as_ref()
     }
 
+    /// The menu with just the project's dev servers. Err: there are none.
+    pub fn open_run(&mut self) -> Result<(), &'static str> {
+        let services = ai::services_for(&self.root, &self.config.services);
+        if services.is_empty() {
+            return Err("No dev servers found: add a \"dev\" script to a package.json, or list them in the config (\"ai\": { \"services\": [...] })");
+        }
+        self.services = Some(services);
+        self.menu_open = true;
+        self.run_only = true;
+        self.menu_sel = 0;
+        Ok(())
+    }
+
     pub fn open_menu(&mut self) {
+        self.run_only = false;
         self.menu_open = true;
         self.menu_sel = 0;
         if let Some(repo) = &self.repo {
