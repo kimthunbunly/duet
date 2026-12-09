@@ -50,7 +50,14 @@ fn main() -> eframe::Result {
         }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_min_inner_size([600.0, 360.0]).with_title("Duet"),
+        // macOS: Duet draws its own title bar (DESIGN.md) under the traffic lights.
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 900.0])
+            .with_min_inner_size([720.0, 400.0])
+            .with_title("Duet")
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false),
         ..Default::default()
     };
     eframe::run_native("Duet", options, Box::new(move |cc| Ok(Box::new(app::CopaneApp::new(cc, root, open)))))

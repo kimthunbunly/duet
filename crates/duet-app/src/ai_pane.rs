@@ -736,58 +736,64 @@ impl AiPane {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, focused: bool, cell: &Cell, out: &mut PaneOutput) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), crate::style::HEADER_H), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, c(col::HEADER_BG));
-        let mut x = rect.left() + 6.0;
+        painter.rect_filled(rect, 0.0, c(col::PANEL_BG));
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, if focused { c(col::BORDER_FOCUSED) } else { c(col::DIVIDER) }));
+        // The pane's name: this is where the AI lives.
+        painter.text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, crate::style::icon::SPARKLE, FontId::monospace(14.0), c(col::AI_EDIT));
+        let title = painter.layout_job(crate::style::caps("AI", if focused { c(col::TEXT) } else { c(col::HEADER_FG) }));
+        let tw = title.size().x;
+        painter.galley(pos2(rect.left() + 34.0, rect.center().y - title.size().y / 2.0), title, c(col::TEXT));
+        let mut x = rect.left() + 34.0 + tw + 14.0;
         let mut activate = None;
         let mut close = None;
         for (i, s) in self.sessions.iter().enumerate() {
             let active = i == self.active;
-            let (mark, mark_color) = if s.error.is_some() {
-                ("✗", col::ERROR)
+            // Activity: working (green), finished while away (clay), asks you (amber), error, stopped.
+            let (dot, tip) = if s.error.is_some() {
+                (col::ERROR, "The terminal shows an error")
             } else if s.attention == Some(StretchEnd::Waiting) {
-                ("?", col::WARN)
+                (col::WARN, "Waiting for your answer")
             } else if s.attention.is_some() {
-                ("●", col::ACCENT)
+                (col::ACCENT, "Finished: new output")
             } else if s.running() {
-                ("●", col::OK)
+                (col::OK, "Running")
             } else {
-                ("○", col::DIM)
+                (col::GUTTER_FG, "Stopped")
             };
-            let label = s.name.to_uppercase();
-            let galley = painter.layout_no_wrap(label.clone(), FontId::proportional(11.5), c(col::TEXT));
-            let w = galley.size().x + 44.0;
-            let tab = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
-            let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click());
+            let galley = painter.layout_no_wrap(s.name.clone(), FontId::proportional(12.5), c(col::TEXT));
+            let w = galley.size().x + 46.0;
+            let tab = Rect::from_min_size(pos2(x, rect.top() + 5.0), vec2(w, rect.height() - 10.0));
+            let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click()).on_hover_text(tip);
             if active {
-                painter.rect_filled(tab, 3.0, c(col::TAB_ACTIVE_BG));
-                if focused {
-                    painter.hline(tab.x_range(), tab.bottom() - 1.0, Stroke::new(2.0, c(col::ACCENT)));
-                }
+                painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::TAB_ACTIVE_BG));
             } else if resp.hovered() {
-                painter.rect_filled(tab, 3.0, c(col::CURRENT_LINE_BG));
+                painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::CURRENT_LINE_BG));
             }
-            painter.text(pos2(tab.left() + 8.0, tab.center().y), Align2::LEFT_CENTER, mark, FontId::proportional(11.0), c(mark_color));
-            let text_color = if active { c(col::TEXT) } else { c(col::HEADER_FG) };
+            painter.circle_filled(pos2(tab.left() + 12.0, tab.center().y), 3.5, c(dot));
+            let text_color = if active { c(col::TEXT) } else { c(col::DIM) };
             painter.galley(pos2(tab.left() + 22.0, tab.center().y - galley.size().y / 2.0), galley, text_color);
-            let close_rect = Rect::from_center_size(pos2(tab.right() - 11.0, tab.center().y), vec2(14.0, 14.0));
+            let close_rect = Rect::from_center_size(pos2(tab.right() - 12.0, tab.center().y), vec2(16.0, 16.0));
             let over_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close_rect.contains(p));
             if resp.hovered() || active {
-                painter.text(close_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), c(if over_close { col::TEXT } else { col::DIM }));
+                if over_close {
+                    painter.rect_filled(close_rect, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
+                }
+                painter.text(close_rect.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, FontId::monospace(12.0), c(if over_close { col::TEXT } else { col::DIM }));
             }
             if resp.clicked() {
                 if over_close { close = Some(i) } else { activate = Some(i) }
             }
-            x += w + 2.0;
+            x += w + 4.0;
         }
         // "+": new agent / terminal / dev server.
-        let plus = Rect::from_min_size(pos2(x + 2.0, rect.top() + 3.0), vec2(24.0, rect.height() - 6.0));
-        let plus_resp = ui.interact(plus, ui.scope_id().with("ai-plus"), Sense::click());
-        if plus_resp.hovered() {
-            painter.rect_filled(plus, 3.0, c(col::CURRENT_LINE_BG));
+        let plus = Rect::from_min_size(pos2(x + 2.0, rect.top() + 5.0), vec2(26.0, rect.height() - 10.0));
+        let plus_resp = ui.interact(plus, ui.scope_id().with("ai-plus"), Sense::click()).on_hover_text("New agent, terminal or dev server");
+        if plus_resp.hovered() || self.menu_open {
+            painter.rect_filled(plus, crate::style::RADIUS_CHIP, c(col::HOVER_BG));
         }
-        painter.text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(16.0), c(col::DIM));
+        painter.text(plus.center(), Align2::CENTER_CENTER, crate::style::icon::ADD, FontId::monospace(14.0), c(if plus_resp.hovered() { col::TEXT } else { col::DIM }));
         if plus_resp.clicked() {
             self.menu_open = !self.menu_open;
             if self.menu_open {
@@ -796,10 +802,10 @@ impl AiPane {
         }
         // ✗ Fix with AI on a terminal showing an error.
         if self.sessions.get(self.active).is_some_and(|s| s.error.is_some()) {
-            let fix = Rect::from_min_size(pos2(rect.right() - 108.0, rect.top() + 4.0), vec2(100.0, rect.height() - 8.0));
+            let fix = Rect::from_min_size(pos2(rect.right() - 118.0, rect.top() + 6.0), vec2(110.0, rect.height() - 12.0));
             let r = ui.interact(fix, ui.scope_id().with("ai-fix"), Sense::click());
-            painter.rect_filled(fix, 3.0, c(if r.hovered() { col::ACCENT_DIM } else { col::SEGMENT_BG }));
-            painter.text(fix.center(), Align2::CENTER_CENTER, "✗ Fix with AI", FontId::proportional(11.5), c(col::ERROR));
+            painter.rect_filled(fix, crate::style::RADIUS_CHIP, c(if r.hovered() { col::AI_REVIEW_BG } else { col::SEGMENT_BG }));
+            painter.text(fix.center(), Align2::CENTER_CENTER, format!("{}  Fix with AI", crate::style::icon::SPARKLE), FontId::proportional(12.0), c(col::AI_EDIT));
             if r.clicked() {
                 out.run_command = Some("ai.fixTerminalError");
             }

@@ -4,7 +4,7 @@
 
 use super::{ConfirmAction, CopaneApp, Focus, Modal, NoticeKind};
 use crate::editor_view::{Decorations, Peek};
-use crate::style::c;
+use crate::style::{self, c};
 use duet_core::buffers::BufferId;
 use duet_core::diff::{Hunk, apply_hunk, hunk_at, hunks, revert_hunk};
 use duet_core::git::{
@@ -44,6 +44,8 @@ pub enum Msg {
 pub enum Sidebar {
     Files,
     Changes,
+    /// The files the AI changed, waiting for review.
+    Review,
 }
 
 /// The source control panel's own state.
@@ -839,62 +841,24 @@ impl CopaneApp {
         });
     }
 
-    /// The sidebar's tab row: Files | Changes.
-    pub(super) fn sidebar_tabs(&mut self, ui: &mut egui::Ui) {
-        if self.git.repo.is_none() {
-            return;
-        }
-        let n = self.git.changed_count();
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            for (tab, label) in [(Sidebar::Files, "Files".to_string()), (Sidebar::Changes, if n > 0 { format!("Changes ({n})") } else { "Changes".into() })] {
-                let on = self.git.sidebar == tab;
-                let r = ui.add(egui::Label::new(RichText::new(label).size(12.5).color(if on { c(col::TEXT) } else { c(col::DIM) }).underline_if(on)).sense(Sense::click()));
-                if r.clicked() {
-                    self.git.sidebar = tab;
-                    if tab == Sidebar::Changes {
-                        self.git.refresh();
-                    }
-                }
-                ui.add_space(8.0);
-            }
+    pub(super) fn git_push(&mut self) {
+        let branch = self.git.branch.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+        self.git.panel.busy = Some("Pushing…".into());
+        self.git.bg(move |r| match r.push() {
+            Ok(()) => Msg::Done { result: Ok("Pushed".into()) },
+            Err((_, true)) => Msg::NeedsUpstream(branch),
+            Err((e, false)) => Msg::Done { result: Err(e) },
         });
+    }
+
+    pub(super) fn git_pull(&mut self) {
+        self.run_op("Pulling…", |r| r.pull().map(|_| "Pulled".into()));
     }
 
     pub(super) fn scm_panel(&mut self, ui: &mut egui::Ui) {
         let Some(repo_top) = self.git.repo.as_ref().map(|r| r.top.clone()) else { return };
         let mut action: Action = None;
         Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-            // Branch, pull, push.
-            ui.horizontal(|ui| {
-                let b = self.git.branch.clone().unwrap_or_default();
-                let mut label = format!("\u{e725} {}", b.name);
-                if b.ahead > 0 {
-                    label.push_str(&format!(" ↑{}", b.ahead));
-                }
-                if b.behind > 0 {
-                    label.push_str(&format!(" ↓{}", b.behind));
-                }
-                if ui.add(egui::Label::new(RichText::new(label).color(c(col::ACCENT))).sense(Sense::click())).on_hover_text("Switch branch").clicked() {
-                    action = Some(Box::new(|a: &mut Self| a.run("git.branches", &a.git.ctx.clone())));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Push").clicked() {
-                        let branch = b.name.clone();
-                        action = Some(Box::new(move |a: &mut Self| {
-                            a.git.panel.busy = Some("Pushing…".into());
-                            a.git.bg(move |r| match r.push() {
-                                Ok(()) => Msg::Done { result: Ok("Pushed".into()) },
-                                Err((_, true)) => Msg::NeedsUpstream(branch),
-                                Err((e, false)) => Msg::Done { result: Err(e) },
-                            });
-                        }));
-                    }
-                    if ui.small_button("Pull").clicked() {
-                        action = Some(Box::new(|a: &mut Self| a.run_op("Pulling…", |r| r.pull().map(|_| "Pulled".into()))));
-                    }
-                });
-            });
             // Commit message.
             let msg_id = egui::Id::unique("duet-commit-message");
             let r = ui.add(
@@ -916,16 +880,31 @@ impl CopaneApp {
             if self.focus != Focus::Scm && r.has_focus() {
                 r.surrender_focus();
             }
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let staged = self.git.entries.iter().filter(|e| e.staged).count();
-                if ui.button(if self.git.panel.amend { "Amend" } else { "Commit" }).on_hover_text(format!("{staged} staged")).clicked() {
+                let branch = self.git.branch.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+                let label = if self.git.panel.amend {
+                    format!("{}  Amend last commit", style::icon::CHECK)
+                } else if staged > 0 && !branch.is_empty() {
+                    format!("{}  Commit {staged} file{} to {branch}", style::icon::CHECK, if staged == 1 { "" } else { "s" })
+                } else {
+                    format!("{}  Commit", style::icon::CHECK)
+                };
+                let w = ui.available_width() - 32.0;
+                if style::primary_button(ui, &label, w).on_hover_text("Commit the staged changes (Ctrl+Enter in the message)").clicked() {
                     action = Some(Box::new(|a: &mut Self| a.commit()));
                 }
-                if ui.button(format!("{} AI message", super::review::AI_MARK)).on_hover_text("Ask the AI CLI for a message from the staged diff").clicked() {
+                let (r, resp) = ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
+                let resp = resp.on_hover_text("Write the message with the AI, from the staged diff");
+                ui.painter().rect_filled(r, style::RADIUS_CONTROL, if resp.hovered() { c(col::AI_REVIEW_BG) } else { c(col::SEGMENT_BG) });
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, style::icon::SPARKLE, egui::FontId::monospace(14.0), c(col::AI_EDIT));
+                if resp.clicked() {
                     action = Some(Box::new(|a: &mut Self| a.ai_commit_message()));
                 }
-                ui.checkbox(&mut self.git.panel.amend, "Amend");
             });
+            ui.checkbox(&mut self.git.panel.amend, RichText::new("Amend the last commit").size(12.0).color(c(col::DIM)));
             if let Some(b) = &self.git.panel.busy {
                 ui.label(RichText::new(b).color(c(col::DIM)).size(12.0));
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -935,25 +914,31 @@ impl CopaneApp {
             let entries = self.git.entries.clone();
             let sections: [(&str, Vec<&StatusEntry>, bool); 3] = [
                 ("Merge conflicts", entries.iter().filter(|e| e.conflict).collect(), false),
-                ("Staged", entries.iter().filter(|e| e.staged).collect(), true),
+                ("Staged changes", entries.iter().filter(|e| e.staged).collect(), true),
                 ("Changes", entries.iter().filter(|e| e.unstaged).collect(), false),
             ];
             let list_h = (ui.available_height() * 0.45).max(120.0);
             egui::ScrollArea::vertical().id_salt("scm-files").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 if entries.is_empty() {
-                    ui.label(RichText::new("No changes").color(c(col::DIM)));
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(style::icon::CHECK).monospace().size(22.0).color(c(col::OK)));
+                        ui.label(RichText::new("Working tree clean").color(c(col::DIM)));
+                    });
                 }
                 for (title, list, staged) in sections {
                     if list.is_empty() {
                         continue;
                     }
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{title} ({})", list.len())).strong().size(12.5));
+                        ui.label(style::caps(&format!("{title}  {}", list.len()), c(col::HEADER_FG)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if title == "Staged" && ui.small_button("Unstage all").clicked() {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if title == "Staged changes" && style::icon_button(ui, style::icon::REMOVE, "Unstage all", false).clicked() {
                                 action = Some(Box::new(|a: &mut Self| a.run_op("Unstaging…", |r| r.unstage_all().map(|_| String::new()))));
                             }
-                            if title == "Changes" && ui.small_button("Stage all").clicked() {
+                            if title == "Changes" && style::icon_button(ui, style::icon::ADD, "Stage all", false).clicked() {
                                 action = Some(Box::new(|a: &mut Self| a.run_op("Staging…", |r| r.stage_all().map(|_| String::new()))));
                             }
                         });
@@ -961,11 +946,12 @@ impl CopaneApp {
                     for e in list {
                         let side_staged = staged;
                         let sel = self.git.panel.selected.as_ref() == Some(&(e.path.clone(), side_staged));
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), style::ROW_H), Sense::click());
+                        let show_actions = sel || ui.rect_contains_pointer(rect);
                         if sel {
-                            ui.painter().rect_filled(rect, 2.0, c(col::SELECTION_BG));
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, 2.0, c(col::CURRENT_LINE_BG));
+                            ui.painter().rect_filled(rect, style::RADIUS_CONTROL, c(col::SELECTION_BG));
+                        } else if show_actions {
+                            ui.painter().rect_filled(rect, style::RADIUS_CONTROL, c(col::CURRENT_LINE_BG));
                         }
                         let letter = if e.untracked {
                             'U'
@@ -982,27 +968,30 @@ impl CopaneApp {
                         let dir = Path::new(&e.rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                         let galley_w = p.text(rect.left_center() + vec2(20.0, 0.0), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), c(col::TEXT)).width();
                         p.text(rect.left_center() + vec2(26.0 + galley_w, 0.0), egui::Align2::LEFT_CENTER, &dir, egui::FontId::proportional(11.5), c(col::DIM));
-                        if let Some((a, d)) = self.git.numstat.get(&(e.path.clone(), side_staged)) {
-                            p.text(rect.right_center() - vec2(64.0, 0.0), egui::Align2::RIGHT_CENTER, format!("+{a} −{d}"), egui::FontId::monospace(11.0), c(col::DIM));
+                        if !show_actions && let Some((a, d)) = self.git.numstat.get(&(e.path.clone(), side_staged)) {
+                            p.text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, format!("+{a} −{d}"), egui::FontId::monospace(11.0), c(col::DIM));
                         }
                         // Row buttons.
                         let btn = |ui: &mut egui::Ui, x: f32, label: &str, tip: &str| -> bool {
-                            let r = egui::Rect::from_center_size(egui::pos2(rect.right() - x, rect.center().y), vec2(18.0, 18.0));
-                            ui.put(r, egui::Button::new(RichText::new(label).size(12.0)).frame(false)).on_hover_text(tip).clicked()
+                            if !show_actions {
+                                return false;
+                            }
+                            let r = egui::Rect::from_center_size(egui::pos2(rect.right() - x, rect.center().y), vec2(22.0, 20.0));
+                            ui.put(r, egui::Button::new(RichText::new(label).monospace().size(13.0)).frame_when_inactive(false)).on_hover_text(tip).clicked()
                         };
                         let path = e.path.clone();
                         let untracked = e.untracked;
                         if side_staged {
-                            if btn(ui, 12.0, "−", "Unstage") {
+                            if btn(ui, 14.0, style::icon::REMOVE, "Unstage") {
                                 action = Some(Box::new(move |a: &mut Self| a.run_op("Unstaging…", move |r| r.unstage(&[path]).map(|_| String::new()))));
                             }
                         } else {
                             let p2 = path.clone();
-                            if btn(ui, 12.0, "+", "Stage") {
+                            if btn(ui, 14.0, style::icon::ADD, "Stage") {
                                 action = Some(Box::new(move |a: &mut Self| a.run_op("Staging…", move |r| r.stage(&[p2]).map(|_| String::new()))));
                             }
                             let p3 = path.clone();
-                            if !e.conflict && btn(ui, 32.0, "↺", "Discard changes") {
+                            if !e.conflict && btn(ui, 38.0, style::icon::DISCARD, "Discard changes") {
                                 action = Some(Box::new(move |a: &mut Self| {
                                     if a.git.panel.confirm_discard.as_ref() == Some(&p3) {
                                         a.git.panel.confirm_discard = None;
@@ -1010,7 +999,7 @@ impl CopaneApp {
                                         a.run_op("Discarding…", move |r| r.revert(&p3, untracked).map(|_| format!("Reverted {rel}")));
                                     } else {
                                         a.git.panel.confirm_discard = Some(p3.clone());
-                                        a.notify(if untracked { "Click ↺ again to delete this new file" } else { "Click ↺ again to discard all changes to this file" }, NoticeKind::Warn);
+                                        a.notify(if untracked { "Click discard again to delete this new file" } else { "Click discard again to throw away all changes to this file" }, NoticeKind::Warn);
                                     }
                                 }));
                             }
@@ -1086,14 +1075,5 @@ impl CopaneApp {
         if let Some(f) = action {
             f(self);
         }
-    }
-}
-
-trait Underline {
-    fn underline_if(self, on: bool) -> Self;
-}
-impl Underline for RichText {
-    fn underline_if(self, on: bool) -> Self {
-        if on { self.underline() } else { self }
     }
 }

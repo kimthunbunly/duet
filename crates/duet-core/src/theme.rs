@@ -81,6 +81,18 @@ pub mod ui {
     pub const ICON_PURPLE: Rgba = claude::PURPLE;
     pub const ICON_FOLDER: Rgba = Rgba::hex(0xd4a27f);
     pub const MODAL_BACKDROP: Rgba = Rgba(0, 0, 0, 0xa0);
+    /// Window chrome: the title bar, the activity rail and the status bar.
+    pub const CHROME_BG: Rgba = Rgba::hex(0x0e0e0e);
+    /// Popups, toasts and dialogs: one step above the panels.
+    pub const RAISED_BG: Rgba = Rgba::hex(0x1f1f1f);
+    /// A hovered control in the chrome.
+    pub const HOVER_BG: Rgba = Rgba::hex(0x232323);
+    /// The search pill and inputs in the chrome.
+    pub const FIELD_BG: Rgba = Rgba::hex(0x1a1a1a);
+    /// Text on an accent-filled button.
+    pub const ON_ACCENT: Rgba = Rgba::hex(0x1a0f0a);
+    /// A key cap's fill.
+    pub const KEYCAP_BG: Rgba = Rgba::hex(0x2a2a2a);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

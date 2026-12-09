@@ -6,7 +6,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("app.restart", "Restart (load a newly installed version)"),
     ("file.openRecent", "Open recent folder…"),
     ("app.reportProblem", "Report a problem (the AI drafts a GitHub issue)"),
-    ("app.installUpdate", "Install the latest copane release"),
+    ("app.installUpdate", "Install the latest Duet release"),
     ("file.save", "Save file"),
     ("file.saveAll", "Save all files"),
     ("file.picker", "Go to file"),

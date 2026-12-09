@@ -2,6 +2,7 @@
 //! commands, modals (picker, palette, go to line, confirm). Port of copane's `app/App.tsx`,
 //! `app/workspace.ts`, `keymap/appKeymap.ts` and the matching parts of `keymap/commands.ts`.
 
+mod chrome;
 mod editing;
 mod git;
 mod review;
@@ -113,6 +114,8 @@ pub struct CopaneApp {
     confirm_turn_undo: bool,
     ed: editing::EditorState,
     git: git::GitState,
+    /// Commands run from the palette, most recent first.
+    recent_cmds: Vec<&'static str>,
 }
 
 impl CopaneApp {
@@ -129,6 +132,7 @@ impl CopaneApp {
             confirm_turn_undo: false,
             ed: editing::EditorState::new(&cc.egui_ctx, wrap),
             git: git::GitState::new(&root, &cc.egui_ctx),
+            recent_cmds: vec![],
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -688,79 +692,9 @@ impl CopaneApp {
 
     // ---- drawing ----
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let mut review_clicked = false;
-        let mut branch_clicked = false;
-        ui.horizontal_centered(|ui| {
-            ui.add_space(6.0);
-            if let Some((k, _)) = &self.pending_chord {
-                ui.label(RichText::new(format!("({}) was pressed. Waiting for the second key of the chord…", pretty_keys(k, self.keymap.mac))).color(c(col::DIM)));
-            } else if let Some(n) = &self.notice {
-                let color = match n.kind {
-                    NoticeKind::Info => col::TEXT,
-                    NoticeKind::Warn => col::WARN,
-                    NoticeKind::Error => col::ERROR,
-                };
-                ui.label(RichText::new(&n.text).color(c(color)));
-            } else if let Some(bl) = self.blame_status() {
-                ui.label(RichText::new(bl).color(c(col::DIM)));
-            } else {
-                ui.label(RichText::new(crate::short_root(&self.root)).color(c(col::DIM)));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
-                let n = self.rv.review.len();
-                if n > 0 {
-                    let label = format!("{}  {n} file{} to review", review::AI_MARK, if n == 1 { "" } else { "s" });
-                    if ui.add(egui::Label::new(RichText::new(label).color(c(col::AI_EDIT))).sense(Sense::click())).clicked() {
-                        review_clicked = true;
-                    }
-                }
-                if let Some(br) = &self.git.branch {
-                    let mut label = format!("\u{e725} {}", br.name);
-                    if br.ahead > 0 {
-                        label.push_str(&format!(" ↑{}", br.ahead));
-                    }
-                    if br.behind > 0 {
-                        label.push_str(&format!(" ↓{}", br.behind));
-                    }
-                    if ui.add(egui::Label::new(RichText::new(label).color(c(col::DIM))).sense(Sense::click())).on_hover_text("Switch branch").clicked() {
-                        branch_clicked = true;
-                    }
-                }
-                if let Some(b) = self.buffers.active() {
-                    let (line, colx) = b.text.pos_to_line_col(b.text.primary().head);
-                    let sel: usize = b.text.selections.iter().map(|s| s.end() - s.start()).sum();
-                    ui.label(RichText::new(b.eol.label()).color(c(col::DIM)));
-                    ui.label(RichText::new("UTF-8").color(c(col::DIM)));
-                    let mut pos = format!("Ln {}, Col {}", line + 1, colx + 1);
-                    if sel > 0 {
-                        pos.push_str(&format!(" ({sel} selected)"));
-                    }
-                    if b.text.selections.len() > 1 {
-                        pos.push_str(&format!(" · {} cursors", b.text.selections.len()));
-                    }
-                    ui.label(RichText::new(pos).color(c(col::DIM)));
-                }
-            });
-        });
-        if review_clicked {
-            self.run("ai.nextChange", ui.ctx());
-        }
-        if branch_clicked {
-            self.run("git.branches", ui.ctx());
-        }
-    }
-
-    fn tree_panel(&mut self, ui: &mut egui::Ui) {
+    fn tree_rows(&mut self, ui: &mut egui::Ui) {
         let focused = self.focus == Focus::Tree;
-        header(ui, &self.root.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default(), focused);
-        self.sidebar_tabs(ui);
-        if self.git.repo.is_some() && self.git.sidebar == git::Sidebar::Changes {
-            self.scm_panel(ui);
-            return;
-        }
-        let row_h = 22.0;
+        let row_h = crate::style::ROW_H;
         let style = self.config.tree.icons;
         let selected = self.tree.selected.clone();
         let rows = self.tree.rows().to_vec();
@@ -830,74 +764,13 @@ impl CopaneApp {
         }
     }
 
-    fn tabs(&mut self, ui: &mut egui::Ui) {
-        let mut activate = None;
-        let mut close = None;
-        egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                let active = self.buffers.active_id();
-                for b in self.buffers.list() {
-                    let is_active = Some(b.id) == active;
-                    let dirty = b.maybe_dirty() && b.dirty();
-                    let label = format!("{}{}", b.name, if b.conflict { " ⚠" } else { "" });
-                    let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), c(col::TEXT));
-                    let w = galley.size().x + 44.0;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                    let bg = if is_active { col::TAB_ACTIVE_BG } else { col::TAB_INACTIVE_BG };
-                    ui.painter().rect_filled(rect, 0.0, c(bg));
-                    if is_active {
-                        ui.painter().hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, c(col::ACCENT)));
-                    }
-                    let text_color = if is_active { c(col::TEXT) } else { c(col::DIM) };
-                    ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
-                    let close_rect = egui::Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(16.0, 16.0));
-                    let hover_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close_rect.contains(p));
-                    let mark = if dirty && !hover_close { "●" } else if resp.hovered() || is_active { "×" } else { "" };
-                    ui.painter().text(close_rect.center(), Align2::CENTER_CENTER, mark, FontId::proportional(13.0), c(col::DIM));
-                    if resp.clicked() {
-                        if hover_close {
-                            close = Some(b.id);
-                        } else {
-                            activate = Some(b.id);
-                        }
-                    }
-                    if resp.middle_clicked() {
-                        close = Some(b.id);
-                    }
-                    resp.on_hover_text(&b.rel_path);
-                }
-            });
-        });
-        if let Some(id) = activate {
-            self.buffers.activate(id);
-            self.focus = Focus::Editor;
-        }
-        if let Some(id) = close {
-            self.close_buffer(id);
-        }
-    }
-
     fn editor_area(&mut self, ui: &mut egui::Ui, events: &[Event]) {
         if self.buffers.list().is_empty() {
-            let rect = ui.available_rect_before_wrap();
-            ui.painter().rect_filled(rect, 0.0, c(col::BG));
-            let lines = [
-                ("Go to file", "file.picker"),
-                ("Command palette", "app.palette"),
-                ("Show / hide the file tree", "view.toggleSidebar"),
-                ("Focus the AI pane", "focus.ai"),
-            ];
-            let mut y = rect.center().y - 50.0;
-            for (label, id) in lines {
-                let keys = self.keymap.shortcut_for(id).unwrap_or_default();
-                ui.painter().text(pos2(rect.center().x - 8.0, y), Align2::RIGHT_CENTER, label, FontId::proportional(14.0), c(col::DIM));
-                ui.painter().text(pos2(rect.center().x + 8.0, y), Align2::LEFT_CENTER, keys, FontId::monospace(13.0), c(col::TEXT));
-                y += 26.0;
-            }
+            self.welcome(ui);
             return;
         }
         self.tabs(ui);
+        self.breadcrumbs(ui);
         let focused = self.focus == Focus::Editor && self.modal.is_none();
         if let Some(b) = self.buffers.active()
             && b.conflict
@@ -942,6 +815,7 @@ impl CopaneApp {
 
     fn ai_panel(&mut self, ui: &mut egui::Ui, events: &[Event]) {
         let focused = self.focus == Focus::Ai && self.modal.is_none();
+        self.review_strip(ui);
         let turns = &mut self.rv.turns;
         let out = self.ai.show(ui, focused, events, &mut |prompt| turns.begin(&prompt));
         if out.clicked {
@@ -997,9 +871,9 @@ impl CopaneApp {
             close = true;
         }
         let file_list = if matches!(modal, Modal::Picker { .. }) { self.file_list() } else { None };
-        let width = 560.0f32.min(ctx.content_rect().width() - 40.0);
-        egui::Area::new(egui::Id::unique("duet-modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 60.0)).show(ctx, |ui| {
-            Frame::popup(ui.style()).fill(c(col::PANEL_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).inner_margin(Margin::same(8)).show(ui, |ui| {
+        let width = 600.0f32.min(ctx.content_rect().width() - 40.0);
+        egui::Area::new(egui::Id::unique("duet-modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, crate::style::TITLE_H + 12.0)).show(ctx, |ui| {
+            Frame::popup(ui.style()).fill(c(col::RAISED_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).corner_radius(crate::style::RADIUS_POPUP).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(width);
                 match &mut modal {
                     Modal::Picker { query, selected, results, for_query } => {
@@ -1036,21 +910,48 @@ impl CopaneApp {
                         }
                     }
                     Modal::Palette { query, selected } => {
-                        let r = ui.add(egui::TextEdit::singleline(query).hint_text("Type a command").desired_width(f32::INFINITY));
+                        let r = ui.add(egui::TextEdit::singleline(query).hint_text("Type a command").font(FontId::proportional(14.5)).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
                         r.request_focus();
-                        let titles: Vec<&str> = commands::COMMANDS.iter().map(|(_, t)| *t).collect();
-                        let matches = fuzzy_filter(query, &titles, 300);
-                        let ordered: Vec<usize> = if query.is_empty() { (0..titles.len()).collect() } else { matches.iter().map(|m| m.index).collect() };
+                        ui.add_space(4.0);
+                        // "Category: title", the AI loop first and quit last; recent commands lead.
+                        let labels: Vec<String> = commands::COMMANDS
+                            .iter()
+                            .map(|(id, t)| {
+                                let (cat, title) = chrome::command_label(id, t);
+                                let mut ch = title.chars();
+                                let title: String = ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default();
+                                if cat.is_empty() { title } else { format!("{cat}: {title}") }
+                            })
+                            .collect();
+                        let ordered: Vec<(usize, Vec<usize>)> = if query.is_empty() {
+                            let mut idx: Vec<usize> = (0..labels.len()).collect();
+                            idx.sort_by_key(|&i| {
+                                let id = commands::COMMANDS[i].0;
+                                let recent = self.recent_cmds.iter().position(|r| *r == id).unwrap_or(usize::MAX);
+                                (recent, chrome::category_rank(chrome::command_label(id, commands::COMMANDS[i].1).0), i)
+                            });
+                            idx.into_iter().map(|i| (i, vec![])).collect()
+                        } else {
+                            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                            let mut m: Vec<(usize, Vec<usize>)> = fuzzy_filter(query, &refs, 300).into_iter().map(|m| (m.index, m.positions)).collect();
+                            // Destructive commands never lead a search (stable: the rest keep their score order).
+                            m.sort_by_key(|(i, _)| chrome::is_destructive(commands::COMMANDS[*i].0));
+                            m
+                        };
                         step(selected, ordered.len(), up, down);
                         let km = &self.keymap;
                         list_rows(ui, ordered.len(), *selected, |i| {
-                            let (id, title) = commands::COMMANDS[ordered[i]];
-                            let pos = matches.iter().find(|m| m.index == ordered[i]).map(|m| m.positions.clone()).unwrap_or_default();
-                            (highlighted(title, &pos), km.shortcut_for(id).unwrap_or_default())
+                            let (ci, pos) = &ordered[i];
+                            let (id, t) = commands::COMMANDS[*ci];
+                            let cat_len = { let (cat, _) = chrome::command_label(id, t); if cat.is_empty() { 0 } else { cat.chars().count() + 2 } };
+                            (palette_label(&labels[*ci], cat_len, pos), km.shortcut_for(id).unwrap_or_default())
                         })
-                        .inspect(|&i| run_cmd = Some(commands::COMMANDS[ordered[i]].0.to_string()));
-                        if enter && let Some(&i) = ordered.get(*selected) {
-                            run_cmd = Some(commands::COMMANDS[i].0.to_string());
+                        .inspect(|&i| run_cmd = Some(commands::COMMANDS[ordered[i].0].0.to_string()));
+                        if enter && let Some((i, _)) = ordered.get(*selected) {
+                            run_cmd = Some(commands::COMMANDS[*i].0.to_string());
+                        }
+                        if ordered.is_empty() {
+                            ui.label(RichText::new("No matching command").color(c(col::DIM)));
                         }
                     }
                     Modal::GotoLine { text } => {
@@ -1107,6 +1008,13 @@ impl CopaneApp {
             return;
         }
         if let Some(id) = run_cmd {
+            if matches!(modal, Modal::Palette { .. })
+                && let Some((cid, _)) = commands::COMMANDS.iter().find(|(c, _)| *c == id)
+            {
+                self.recent_cmds.retain(|r| r != cid);
+                self.recent_cmds.insert(0, cid);
+                self.recent_cmds.truncate(6);
+            }
             self.modal = None;
             self.run(&id, ctx);
             return;
@@ -1134,13 +1042,13 @@ fn step(selected: &mut usize, len: usize, up: bool, down: bool) {
 /// A scrolling list of rows (label, right-hand hint); returns the clicked row.
 fn list_rows(ui: &mut egui::Ui, len: usize, selected: usize, mut row: impl FnMut(usize) -> (egui::text::LayoutJob, String)) -> Option<usize> {
     let mut clicked = None;
-    let row_h = 24.0;
-    egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, true]).show_rows(ui, row_h, len, |ui, range| {
+    let row_h = 28.0;
+    egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show_rows(ui, row_h, len, |ui, range| {
         for i in range {
             let (job, hint) = row(i);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
             if i == selected {
-                ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
+                ui.painter().rect_filled(rect, crate::style::RADIUS_CHIP, c(col::SELECTION_BG));
                 resp.scroll_to_me(None);
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
@@ -1148,7 +1056,7 @@ fn list_rows(ui: &mut egui::Ui, len: usize, selected: usize, mut row: impl FnMut
             let galley = ui.painter().layout_job(job);
             ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, c(col::TEXT));
             if !hint.is_empty() {
-                ui.painter().text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, hint, FontId::monospace(12.0), c(col::DIM));
+                crate::style::keycaps(ui.painter(), rect.right() - 8.0, rect.center().y, &hint);
             }
             if resp.clicked() {
                 clicked = Some(i);
@@ -1156,6 +1064,22 @@ fn list_rows(ui: &mut egui::Ui, len: usize, selected: usize, mut row: impl FnMut
         }
     });
     clicked
+}
+
+/// A palette row: the "Category: " prefix dim, matched chars in the accent colour.
+fn palette_label(text: &str, cat_len: usize, positions: &[usize]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for (i, ch) in text.chars().enumerate() {
+        let color = if positions.contains(&i) {
+            c(col::ACCENT)
+        } else if i < cat_len {
+            c(col::DIM)
+        } else {
+            c(col::TEXT)
+        };
+        job.append(&ch.to_string(), 0.0, egui::TextFormat { font_id: FontId::proportional(13.5), color, ..Default::default() });
+    }
+    job
 }
 
 /// Text with the fuzzy-matched chars in the accent colour.
@@ -1170,16 +1094,6 @@ fn highlighted(text: &str, positions: &[usize]) -> egui::text::LayoutJob {
         );
     }
     job
-}
-
-fn header(ui: &mut egui::Ui, title: &str, focused: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, c(col::HEADER_BG));
-    let color = if focused { c(col::ACCENT) } else { c(col::HEADER_FG) };
-    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(12.0), color);
-    if focused {
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c(col::BORDER_FOCUSED)));
-    }
 }
 
 fn is_modifier_only(_k: Key) -> bool {
@@ -1249,15 +1163,19 @@ impl eframe::App for CopaneApp {
             Focus::Tree | Focus::Find | Focus::Scm => (vec![], vec![]),
         };
 
-        let status = Frame::new().fill(c(col::STATUS_BG));
-        egui::Panel::bottom("status").exact_size(24.0).frame(status).show(ui, |ui| self.status_bar(ui));
+        let chrome = Frame::new().fill(c(col::CHROME_BG));
+        egui::Panel::top("titlebar").exact_size(crate::style::TITLE_H).frame(chrome).show(ui, |ui| self.title_bar(ui));
+        egui::Panel::bottom("status").exact_size(crate::style::STATUS_H).frame(chrome).show(ui, |ui| self.status_bar(ui));
+        if self.maximized.is_none() {
+            egui::Panel::left("rail").exact_size(crate::style::RAIL_W).resizable(false).frame(chrome).show(ui, |ui| self.rail(ui));
+        }
 
         let show_tree = self.tree_visible && self.maximized.is_none();
         let show_ai = self.ai_visible && self.maximized != Some(Focus::Editor);
         let show_editor = self.maximized != Some(Focus::Ai);
         let panel = Frame::new().fill(c(col::PANEL_BG));
         if show_tree {
-            egui::Panel::left("tree").resizable(true).default_size(250.0).frame(panel).show(ui, |ui| self.tree_panel(ui));
+            egui::Panel::left("tree").resizable(true).default_size(260.0).size_range(180.0..=600.0).frame(panel).show(ui, |ui| self.sidebar(ui));
         }
         if show_ai {
             let w = ui.available_width();
@@ -1268,6 +1186,7 @@ impl eframe::App for CopaneApp {
         if show_editor {
             egui::CentralPanel::default().frame(Frame::new().fill(c(col::BG))).show(ui, |ui| self.editor_area(ui, &editor_events));
         }
+        self.toasts(&ctx);
         self.modal_ui(&ctx);
     }
 }
