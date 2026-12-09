@@ -113,9 +113,17 @@ undo of a single change from the turns dialog (the peek does that per file).
   bar, inline and as a column (Alt+B); history and branch dialogs. Multi-repo scan is deferred:
   Duet follows the open folder's repository.
 
-### Phase 7: language servers (port of `lsp/`)
+### Phase 7: language servers (port of `lsp/`) ✅
 - Server per language / package, diagnostics + Problems, completion, hover, signature help,
   definition, references, rename, code actions, formatting (Prettier / bun fmt / LSP), symbols.
+- Done: `crates/duet-lsp` (stdio JSON-RPC client, copane's server table, non-blocking manager with
+  debounced changes, restarts and idle stop; 36 tests with a fake server) and `app/lsp.rs`:
+  squiggles + the worst message after each line, problems in the status bar, Problems list,
+  F8 next problem, completion as you type (↑↓ Enter / Tab, docs of the selected item), hover on
+  mouse rest or Cmd+Alt+I, signature help on `(` `,`, F12 / Cmd-click definition, references,
+  F2 rename across files, Cmd+. quick fixes, organize imports, format (and format on save),
+  symbols in file / project, Ctrl+K F sends the problems to the AI. Checked with clangd.
+  Not ported: Prettier / bun fmt as formatters (the server formats).
 
 ### Phase 8: the rest
 - Markdown preview, image tabs (GIF), welcome page + recent folders, layout / session restore,

@@ -25,6 +25,46 @@ pub const TAB: usize = 4;
 pub struct EditorOutput {
     pub copy: Option<String>,
     pub clicked: bool,
+    /// The primary caret on screen (for popups: completion, hover, signature help).
+    pub caret: Option<Rect>,
+    /// The char position under the mouse, and where the mouse is.
+    pub hover: Option<(usize, Pos2)>,
+    /// Cmd / Ctrl-click: go to the definition at this position.
+    pub definition: Option<usize>,
+}
+
+/// Problems in a file, and per line the worst one's (severity, message).
+pub type DiagSet = Arc<(Vec<Diag>, HashMap<usize, (u8, String)>)>;
+
+/// A language server problem, in char columns.
+#[derive(Clone, Copy)]
+pub struct Diag {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    /// 1 error, 2 warning, 3 info.
+    pub severity: u8,
+}
+
+pub fn severity_color(sev: u8) -> Color32 {
+    match sev {
+        1 => c(col::ERROR),
+        2 => c(col::WARN),
+        _ => c(col::ICON_BLUE),
+    }
+}
+
+/// A wavy underline from x0 to x1.
+fn squiggle(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let mut pts = vec![];
+    let mut x = x0;
+    let mut up = true;
+    while x < x1 {
+        pts.push(pos2(x, if up { y - 1.2 } else { y + 1.2 }));
+        x += 2.5;
+        up = !up;
+    }
+    pts.push(pos2(x1, y));
+    p.add(egui::Shape::line(pts, Stroke::new(1.0, color)));
 }
 
 /// Visual column of a char column (tabs expand to the next multiple of TAB).
@@ -114,6 +154,8 @@ pub struct Decorations {
     pub inline_blame: Option<(usize, String)>,
     /// The blame column (Alt+B): a label per line.
     pub blame_column: Option<Arc<Vec<String>>>,
+    /// Language server problems, and per line the worst one's message (drawn after the line).
+    pub diags: Option<DiagSet>,
 }
 
 pub struct Peek {
@@ -235,6 +277,8 @@ pub struct EditorView<'a> {
     /// The caret was moved by a command: scroll it to the middle of the view.
     pub reveal: bool,
     pub wrap: bool,
+    /// Cmd / Ctrl-click goes to a definition (a language server serves this file).
+    pub def_click: bool,
 }
 
 fn color(r: Rgba) -> Color32 {
@@ -293,6 +337,9 @@ impl EditorView<'_> {
                 if mods.shift {
                     let anchor = buf.text.primary().anchor;
                     buf.text.selections = vec![Selection { anchor, head: pos }];
+                } else if self.def_click && mods.command && resp.clicked() {
+                    buf.text.set_caret(pos);
+                    out.definition = Some(pos);
                 } else if mods.alt || (cfg!(target_os = "macos") && mods.mac_cmd) {
                     buf.text.selections.push(Selection::caret(pos));
                 } else {
@@ -316,8 +363,15 @@ impl EditorView<'_> {
             }
         }
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x >= text_left) {
-                egui::CursorIcon::Text
+            let hp = ui.input(|i| i.pointer.hover_pos());
+            if let Some(p) = hp
+                && p.x >= text_left
+            {
+                out.hover = Some((pos_at(buf, layout, p - vec2(m.char_w / 2.0, 0.0)), p));
+            }
+            let link = self.def_click && mods.command;
+            ui.ctx().set_cursor_icon(if hp.is_some_and(|p| p.x >= text_left) {
+                if link { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text }
             } else {
                 egui::CursorIcon::Default
             });
@@ -501,6 +555,30 @@ impl EditorView<'_> {
             let job = row_job(&text, start, end, spans, &m);
             let galley = ui.fonts_mut(|f| f.layout_job(job));
             text_painter.galley(pos2(text_left - buf.scroll.0, ty), galley, c(col::TEXT));
+            let mut lens_here = false;
+            if let Some(dg) = &self.decor.diags {
+                for d in dg.0.iter().filter(|d| d.start.0 <= line && d.end.0 >= line) {
+                    let a = if d.start.0 == line { d.start.1 } else { 0 };
+                    let z = if d.end.0 == line { d.end.1 } else { text.chars().count() };
+                    let (a, mut z) = (a.max(start), z.min(end));
+                    if a > z || (a == z && !(a == d.start.1 && d.start.0 == line)) {
+                        continue;
+                    }
+                    if z == a {
+                        z = a + 1;
+                    }
+                    let (x0, x1) = (x_of(&text, start, a), x_of(&text, start, a) + (visual_col(&text, z) as f32 - visual_col(&text, a) as f32).max(1.0) * m.char_w);
+                    squiggle(&text_painter, x0, x1, y + m.line_h - 2.5, severity_color(d.severity));
+                }
+                if let Some((sev, msg)) = dg.1.get(&line)
+                    && end == t.line_len(line)
+                {
+                    lens_here = true;
+                    let x = x_of(&text, start, end) + m.char_w * 3.0;
+                    let first: String = msg.lines().next().unwrap_or("").chars().take(160).collect();
+                    text_painter.text(pos2(x, ty), egui::Align2::LEFT_TOP, first, FontId::proportional(m.font.size * 0.9), severity_color(*sev).gamma_multiply(0.75));
+                }
+            }
             if let Some(bc) = &self.decor.blame_column
                 && start == 0
                 && let Some(label) = bc.get(line)
@@ -515,6 +593,7 @@ impl EditorView<'_> {
                 );
             }
             if let Some((bl, text_b)) = &self.decor.inline_blame
+                && !lens_here
                 && *bl == line
                 && end == t.line_len(line)
             {
@@ -527,6 +606,16 @@ impl EditorView<'_> {
             } else {
                 let num_color = if is_caret_line { c(col::TEXT) } else { c(col::GUTTER_FG) };
                 painter.text(pos2(text_left - m.char_w * 1.5, ty), egui::Align2::RIGHT_TOP, (line + 1).to_string(), m.font.clone(), num_color);
+            }
+        }
+        {
+            let (line, colx) = t.pos_to_line_col(t.primary().head);
+            let r = layout.row_of(line, colx);
+            if r >= first && r <= first + rows_visible {
+                let (_, start, _) = layout.row(t, r);
+                let x = x_of(&t.line(line), start, colx);
+                let y = y0 + (r - first) as f32 * m.line_h;
+                out.caret = Some(Rect::from_min_size(pos2(x, y), vec2(2.0, m.line_h)));
             }
         }
         // Carets (blink only while focused).

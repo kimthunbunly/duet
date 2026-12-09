@@ -360,6 +360,20 @@ impl CopaneApp {
             if changed > 0 && item(ui, small(format!("{} {changed} changed", icon::SOURCE_CONTROL), col::DIM), "Source control") {
                 cmd = Some("git.changes");
             }
+            let (errors, warnings) = self.problem_counts();
+            if errors + warnings > 0 {
+                let mut label = String::new();
+                if errors > 0 {
+                    label.push_str(&format!("{} {errors}", icon::ERROR));
+                }
+                if warnings > 0 {
+                    label.push_str(&format!("{}{} {warnings}", if errors > 0 { "  " } else { "" }, icon::WARNING));
+                }
+                let color = if errors > 0 { col::ERROR } else { col::WARN };
+                if item(ui, small(label, color), "Problems") {
+                    cmd = Some("lsp.problems");
+                }
+            }
             let n = self.rv.review.len();
             if n > 0 && item(ui, small(format!("{} {n} to review", icon::SPARKLE), col::AI_EDIT), "Review the AI's changes") {
                 cmd = Some("ai.nextChange");
@@ -371,6 +385,10 @@ impl CopaneApp {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let Some(b) = self.buffers.active() else { return };
+                let servers = self.lsp_status();
+                if !servers.is_empty() {
+                    ui.label(small(servers, col::GUTTER_FG)).on_hover_text("Language servers");
+                }
                 if let Some(lang) = duet_syntax::language_for(&b.name) {
                     let mut name: Vec<char> = lang.replace(['_', '-'], " ").chars().collect();
                     if let Some(f) = name.first_mut() {

@@ -873,6 +873,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "duet-core",
+ "duet-lsp",
  "duet-syntax",
  "duet-term",
  "eframe",
@@ -895,6 +896,15 @@ dependencies = [
  "similar",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "duet-lsp"
+version = "0.1.0"
+dependencies = [
+ "duet-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

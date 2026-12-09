@@ -5,6 +5,7 @@
 mod chrome;
 mod editing;
 mod git;
+mod lsp;
 mod review;
 
 use crate::ai_pane::AiPane;
@@ -80,6 +81,11 @@ enum Modal {
     Compare { title: String, rows: Vec<(char, String)> },
     History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize },
     Branches { query: String, selected: usize, list: Vec<duet_core::git::Branch>, delete: bool },
+    /// Problems, references, symbols in a file.
+    Locations { title: String, query: String, selected: usize, rows: Vec<lsp::LocRow> },
+    WsSymbols { query: String, sent: Option<String>, selected: usize, rows: Vec<lsp::LocRow> },
+    Actions { path: PathBuf, actions: Vec<duet_lsp::CodeAction>, selected: usize },
+    Rename { text: String, path: PathBuf, at: duet_lsp::Position },
 }
 
 /// The project file list for Ctrl+P, built on a background thread.
@@ -116,6 +122,9 @@ pub struct CopaneApp {
     git: git::GitState,
     /// Commands run from the palette, most recent first.
     recent_cmds: Vec<&'static str>,
+    lsp: lsp::LspState,
+    /// The primary caret on screen last frame (popups anchor to it).
+    caret_rect: Option<egui::Rect>,
 }
 
 impl CopaneApp {
@@ -133,6 +142,8 @@ impl CopaneApp {
             ed: editing::EditorState::new(&cc.egui_ctx, wrap),
             git: git::GitState::new(&root, &cc.egui_ctx),
             recent_cmds: vec![],
+            lsp: lsp::LspState::new(&root, &config, &cc.egui_ctx),
+            caret_rect: None,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -207,6 +218,9 @@ impl CopaneApp {
     // ---- commands ----
 
     fn run(&mut self, id: &str, ctx: &egui::Context) {
+        if self.lsp_intercept(id) {
+            return;
+        }
         match id {
             "app.quit" => self.request_quit(ctx),
             "file.save" => self.save_active(),
@@ -363,6 +377,7 @@ impl CopaneApp {
                 }
                 None => self.notify("No terminal shows an error", NoticeKind::Info),
             },
+            other if self.lsp_command(other, self.caret_rect) => {}
             other if self.git_command(other) => {}
             other => {
                 let title = commands::title(other).unwrap_or(other);
@@ -443,6 +458,10 @@ impl CopaneApp {
 
     fn save_active(&mut self) {
         let Some(id) = self.buffers.active_id() else { return };
+        // Format on save: the save follows the server's edits.
+        if self.config.editor.format_on_save && self.request_format(true, true) {
+            return;
+        }
         match self.save_buffer(id) {
             Ok(()) => {
                 // Our own write: the watcher's event finds the same hash and does nothing.
@@ -534,6 +553,8 @@ impl CopaneApp {
         self.rv.save_now(&old);
         self.rv = review::ReviewState::new(&root);
         self.git = git::GitState::new(&root, ctx);
+        self.lsp.mgr.shutdown();
+        self.lsp = lsp::LspState::new(&root, &self.config, ctx);
         self.root = root;
         self.focus = Focus::Tree;
     }
@@ -800,11 +821,19 @@ impl CopaneApp {
         let mut decor = self.decorations();
         self.editing_decorations(&mut decor);
         self.git_decorations(&mut decor);
+        self.lsp_decorations(&mut decor);
         let reveal = std::mem::take(&mut self.rv.reveal);
         let wrap = self.ed.wrap;
+        let def_click = self.buffers.active().is_some_and(|b| self.lsp.mgr.has_server(&b.path));
         let Some(b) = self.buffers.active_mut() else { return };
         let view = self.ed.views.entry(b.id).or_default();
-        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap }.show(ui, b, view, events);
+        let out = EditorView { cfg: &cfg, focused, decor: &decor, reveal, wrap, def_click }.show(ui, b, view, events);
+        self.caret_rect = out.caret;
+        self.lsp_hover_dwell(out.hover, ui.ctx());
+        if out.definition.is_some() {
+            self.focus = Focus::Editor;
+            self.run("lsp.definition", &ui.ctx().clone());
+        }
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -973,6 +1002,26 @@ impl CopaneApp {
                     }
                     Modal::Compare { title, rows } => editing::compare_ui(ui, title, rows),
                     Modal::History { title, path, entries, selected } => self.history_ui(ui, title, path, entries, selected, up, down, enter),
+                    Modal::Locations { title, query, selected, rows } => {
+                        if self.locations_ui(ui, title, query, selected, rows, up, down, enter) {
+                            close = true;
+                        }
+                    }
+                    Modal::WsSymbols { query, sent, selected, rows } => {
+                        if self.ws_symbols_ui(ui, query, sent, selected, rows, up, down, enter) {
+                            close = true;
+                        }
+                    }
+                    Modal::Actions { path, actions, selected } => {
+                        if self.actions_ui(ui, path, actions, selected, up, down, enter) {
+                            close = true;
+                        }
+                    }
+                    Modal::Rename { text, path, at } => {
+                        if self.rename_ui(ui, text, path, *at, enter) {
+                            close = true;
+                        }
+                    }
                     Modal::Branches { query, selected, list, delete } => {
                         if self.branches_ui(ui, query, selected, list, *delete, up, down, enter) {
                             close = true;
@@ -1131,10 +1180,12 @@ impl eframe::App for CopaneApp {
         self.review_tick(&ctx);
         self.syntax_tick();
         self.git_tick();
+        self.lsp_tick();
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
             let root = self.root.clone();
             self.rv.save_now(&root);
             self.ai.shutdown();
+            self.lsp.mgr.shutdown();
         }
         if let Some(n) = &self.notice
             && n.at.elapsed() > Duration::from_secs(if n.kind == NoticeKind::Info { 4 } else { 10 })
@@ -1156,7 +1207,8 @@ impl eframe::App for CopaneApp {
         }
         let (editor_events, ai_events) = match self.focus {
             Focus::Editor => {
-                let ev = self.peek_keys(events, &ctx);
+                let ev = self.lsp_keys(events);
+                let ev = self.peek_keys(ev, &ctx);
                 (self.git_peek_keys(ev, &ctx), vec![])
             }
             Focus::Ai => (vec![], events),
@@ -1185,6 +1237,17 @@ impl eframe::App for CopaneApp {
         }
         if show_editor {
             egui::CentralPanel::default().frame(Frame::new().fill(c(col::BG))).show(ui, |ui| self.editor_area(ui, &editor_events));
+        }
+        // Typing may open completion or signature help.
+        if self.focus == Focus::Editor && self.modal.is_none() {
+            let typed: String = editor_events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+            if !typed.is_empty() {
+                self.lsp_typed(&typed);
+            }
+        }
+        if self.modal.is_none() && show_editor {
+            let caret = self.caret_rect;
+            self.lsp_popups(&ctx, caret);
         }
         self.toasts(&ctx);
         self.modal_ui(&ctx);

@@ -1,0 +1,10 @@
+[package]
+name = "duet-lsp"
+version = "0.1.0"
+edition = "2024"
+description = "Duet's language-server client (port of copane's src/lsp): stdio JSON-RPC, server table, non-blocking manager."
+
+[dependencies]
+duet-core = { path = "../duet-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
