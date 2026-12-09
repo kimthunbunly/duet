@@ -1,0 +1,102 @@
+# copane-rs: porting copane to a native Rust desktop app
+
+copane (`../copane`) is a terminal code editor written in TypeScript on Bun + OpenTUI (React), about 24k
+lines in `src/`. It puts an editor and an AI coding CLI (Claude Code by default) side by side and
+wires them together: send context with Ctrl+L, watch edits reload live, review / accept / undo what
+the AI changed, git and language servers built in.
+
+copane-rs keeps that product and its behaviour (keys, config file, state folders), but runs as a
+**native windowed application** instead of inside a terminal.
+
+## Stack decisions
+
+| Concern | copane (TS) | copane-rs | Why |
+| --- | --- | --- | --- |
+| UI | OpenTUI React in a terminal | **egui / eframe** (wgpu/glow) | Mature, cross-platform (macOS, Linux, Windows), immediate mode is easy to port component by component. The core crates know nothing of egui, so the UI can be swapped (e.g. GPUI) later. |
+| Text buffer | OpenTUI textarea | **ropey** rope + own undo stack | Fast edits in large files, cheap snapshots for undo. |
+| Highlighting | tree-sitter WASM grammars + `.scm` queries | **tree-sitter** native crates + `tree-sitter-highlight` | Same queries (`assets/grammars/*/highlights.scm`) can be reused. |
+| AI pane | Bun PTY + xterm-like emulator | **portable-pty** + **alacritty_terminal** | A real terminal emulator grid drawn in egui; Claude Code runs unchanged. |
+| File tree / ignore | `ignore` npm + own walker | **ignore** crate (ripgrep's) | Same .gitignore semantics, fast parallel walk. |
+| Watcher | `fs.watch` | **notify** (debounced) | Cross-platform. |
+| Git | `git` CLI | `git` CLI (same commands) | Behaviour identical to copane; `gix` can replace hot paths later. |
+| LSP | own JSON-RPC client | **lsp-types** + own stdio JSON-RPC | Same server table (`lsp/servers.ts`). |
+| Config | zod schema, JSONC | **serde** + **json5** (comments, trailing commas) | Same file: `~/.config/copane/config.json`. |
+| Markdown preview | `marked` + own renderer | **pulldown-cmark** → egui | |
+| Clipboard | OSC 52 / pbcopy | **arboard** | |
+
+## Workspace layout
+
+```
+copane-rs/
+  crates/
+    copane-core/   UI-agnostic logic: config, theme, fuzzy, ignore, file tree, buffers, keymap, commands
+    copane-term/   PTY + terminal emulator (phase 4)
+    copane-git/    git commands, status, hunks, blame (phase 6)
+    copane-lsp/    language-server client (phase 7)
+    copane-app/    the egui application (binary: copane)
+```
+
+## Phases
+
+Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
+
+### Phase 0: scaffold ✅
+- Cargo workspace, crates, this plan.
+
+### Phase 1: core logic ✅ (port of `config/`, `files/fuzzy.ts`, `files/ignore.ts`, `files/walk.ts`, `files/TreeModel.ts`, `keymap/`)
+- Config schema with defaults, JSONC loading with warnings (`config/schema.ts`, `config/load.ts`).
+- Theme colours (`config/theme.ts`) as data.
+- Fuzzy scorer, identical scoring (`files/fuzzy.ts`), with tests.
+- Ignore matcher (hard excludes + .gitignore, faded "ignored" entries) and directory listing / file walk.
+- Lazy file tree model: expand, collapse, reveal, move selection, fs-change refresh.
+- Text buffer on ropey: open/save, EOL + BOM preserved, dirty tracking, undo/redo, cursor + selection.
+- Buffer store: open tabs, active tab, close, reopen closed.
+- Key bindings: layers (global / editor / tree / ai), chords (`ctrl+k s`), Cmd-as-Ctrl on macOS, config overrides.
+
+### Phase 2: application shell ✅ (port of `app/App.tsx`, `Sidebar`, `FileTree`, `Tabs`, `StatusBar`, `FilePicker`, `CommandPalette`)
+- Window with three resizable panes: file tree | editor | AI pane, Claude-dark theme.
+- File tree with icons, ignored entries faded, click / keyboard navigation.
+- Tabs, editor view with gutter, caret, selection, mouse + keyboard editing, scrolling, save.
+- Status bar (file, cursor position, notices), Ctrl+P file picker, F1 command palette.
+- `copane [path]` CLI argument, open folder dialog.
+
+### Phase 3: editor depth (port of `editor/`)
+- Tree-sitter highlighting with copane's `highlights.scm` and syntax theme.
+- Find / replace bar, go to line, multi-cursor (Ctrl+D), line ops (move, duplicate, delete, comment).
+- Auto indent, auto closing brackets, word wrap, indent guides, bracket match, word occurrences.
+- Reload from disk, conflict bar (merge both / compare / use disk / keep mine), `merge.ts` three-way merge.
+
+### Phase 4: AI pane (port of `ai/TerminalPane.tsx`, `AgentProcess.ts`, `sendToAgent.ts`, `services.ts`)
+- `copane-term`: PTY spawn of `ai.command`, alacritty_terminal grid, renderer in egui, input encoding,
+  resize, scrollback, selection + copy, links (`file:line`, URLs).
+- Tabs: agents, shell terminals, dev servers (package.json dev scripts, compose); error detection (✗).
+- Ctrl+L send context (`@file#L10-20` + snippet), save-before-AI, notify when the AI finishes.
+- Claude session resume across restarts.
+
+### Phase 5: AI review loop (port of `ai/turns.ts`, `ai/review.ts`, `askAi.ts`, watcher flow)
+- File watcher → reload clean buffers (undoable), flash changed lines, conflict for dirty ones.
+- Unreviewed AI changes: gutter marks, review bar, Alt+N / Alt+P, accept / undo per change / file / all.
+- Turns (Ctrl+Alt+Z): files per prompt with +/− counts, undo a turn / file / change.
+- Fix problems (Ctrl+K F), review changes (Ctrl+K D), fix terminal error (Ctrl+K E).
+
+### Phase 6: git (port of `git/`, `files/gitStatus.ts`)
+- Status in tree + gutter change markers, source control panel (stage / unstage hunks, commit, push,
+  AI commit message), blame (status bar, inline, column), file history, branches, conflict resolution,
+  multi-repo scan.
+
+### Phase 7: language servers (port of `lsp/`)
+- Server per language / package, diagnostics + Problems, completion, hover, signature help,
+  definition, references, rename, code actions, formatting (Prettier / bun fmt / LSP), symbols.
+
+### Phase 8: the rest
+- Markdown preview, image tabs (GIF), welcome page + recent folders, layout / session restore,
+  VS Code settings import, project search & replace panel, help modal, resources in status bar,
+  auto-update + packaging (`.app` bundle, AppImage, Windows installer), CI.
+
+## Porting rules
+- Behaviour, key bindings and config keys follow copane; the README of copane is the spec.
+- UI-free logic goes in `copane-core` (or the phase's crate) with unit tests, mirroring `copane/test/`.
+- A UI action must never take the app down (copane's `safely()`): errors become notices.
+- Things that existed only because of terminal limits (Alt stand-ins for keys terminals can't send,
+  Nerd Font install, image protocols, width-method hacks) are dropped; real key combos are used,
+  while the copane bindings keep working.
