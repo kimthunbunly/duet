@@ -7,6 +7,8 @@ mod editing;
 mod git;
 mod lsp;
 mod review;
+mod workspace;
+pub use workspace::Leave;
 
 use crate::ai_pane::AiPane;
 use crate::editor_view::{self, EditorView};
@@ -65,8 +67,8 @@ struct Notice {
 enum ConfirmAction {
     SaveClose(BufferId),
     DiscardClose(BufferId),
-    SaveAllQuit,
-    Quit,
+    SaveAllLeave(Leave),
+    Leave(Leave),
     Cancel,
     Publish(String),
     ForceDeleteBranch(String),
@@ -86,6 +88,9 @@ enum Modal {
     WsSymbols { query: String, sent: Option<String>, selected: usize, rows: Vec<lsp::LocRow> },
     Actions { path: PathBuf, actions: Vec<duet_lsp::CodeAction>, selected: usize },
     Rename { text: String, path: PathBuf, at: duet_lsp::Position },
+    Help,
+    /// A popup of plain text (the resource breakdown).
+    Info { text: String },
 }
 
 /// The project file list for Ctrl+P, built on a background thread.
@@ -125,25 +130,38 @@ pub struct CopaneApp {
     lsp: lsp::LspState,
     /// The primary caret on screen last frame (popups anchor to it).
     caret_rect: Option<egui::Rect>,
+    /// Open Recent Folder: the welcome page over the editor.
+    recent_page: Option<crate::welcome::Welcome>,
+    /// Pane widths the user dragged (layout.json).
+    layout: duet_core::state::Layout,
+    layout_seen: bool,
+    /// CPU / memory in the status bar, toggled for this session; None follows the config.
+    resources_override: Option<bool>,
+    resources: Option<workspace::Resources>,
 }
 
 impl CopaneApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open: Option<PathBuf>) -> Self {
-        crate::style::install(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, restored: Option<duet_core::state::RestoreState>) -> Self {
+        crate::style::install(ctx);
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let wrap = config.editor.word_wrap;
         let tree = TreeModel::new(&root, config.tree.show_ignored);
-        let ai = AiPane::new(root.clone(), config.ai.clone(), cc.egui_ctx.clone());
+        let ai = AiPane::new(root.clone(), config.ai.clone(), ctx.clone());
         let mut app = Self {
             ai,
             rv: review::ReviewState::new(&root),
             confirm_turn_undo: false,
-            ed: editing::EditorState::new(&cc.egui_ctx, wrap),
-            git: git::GitState::new(&root, &cc.egui_ctx),
+            ed: editing::EditorState::new(ctx, wrap),
+            git: git::GitState::new(&root, ctx),
             recent_cmds: vec![],
-            lsp: lsp::LspState::new(&root, &config, &cc.egui_ctx),
+            lsp: lsp::LspState::new(&root, &config, ctx),
             caret_rect: None,
+            recent_page: None,
+            layout: duet_core::state::load_layout(),
+            layout_seen: false,
+            resources_override: None,
+            resources: None,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -156,19 +174,31 @@ impl CopaneApp {
             notice: None,
             pending_chord: None,
             files: FileList::default(),
-            watcher: FileWatcher::start(&root, cc.egui_ctx.clone()).ok(),
+            watcher: FileWatcher::start(&root, ctx.clone()).ok(),
             allow_close: false,
             title: String::new(),
             root,
         };
+        duet_core::state::record_recent(&app.root);
         if let Some(w) = warning {
             app.notify(w, NoticeKind::Warn);
         } else if !unknown.is_empty() {
             app.notify(format!("Unknown commands in config keys: {}", unknown.join(", ")), NoticeKind::Warn);
+        } else if let Some(problem) = duet_core::state::state_dir_problem() {
+            app.notify(problem, NoticeKind::Error);
         }
-        if let Some(p) = open {
-            app.open_file(&p);
+        // A file given: the editor. Otherwise the AI (the tree when the AI starts hidden).
+        app.focus = if open.is_some() { Focus::Editor } else if app.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };
+        app.restore_recovery();
+        match restored {
+            Some(st) if !st.files.is_empty() => app.restore_tabs(&st),
+            _ => {
+                if let Some(p) = open {
+                    app.open_file(&p);
+                }
+            }
         }
+        app.sync_resources(ctx);
         app
     }
 
@@ -222,7 +252,9 @@ impl CopaneApp {
             return;
         }
         match id {
-            "app.quit" => self.request_quit(ctx),
+            "app.quit" => self.leave(Leave::Quit, ctx),
+            "app.restart" => self.leave(Leave::Restart, ctx),
+            "view.toggleResources" => self.toggle_resources(ctx),
             "file.save" => self.save_active(),
             "file.saveAll" => {
                 for (p, e) in self.save_all_buffers() {
@@ -313,7 +345,10 @@ impl CopaneApp {
                 }
                 self.open_file(&p);
             }
-            "file.openRecent" => self.open_folder_dialog(ctx),
+            "file.openRecent" => {
+                let list = duet_core::state::load_recent().into_iter().filter(|r| r.path != self.root).collect();
+                self.recent_page = Some(crate::welcome::Welcome::new(list, self.root.clone(), false));
+            }
             "file.revealInOS" => {
                 let target = if self.focus == Focus::Tree { self.tree.selected.clone() } else { self.buffers.active().map(|b| b.path.clone()) };
                 if let Some(p) = target {
@@ -324,7 +359,7 @@ impl CopaneApp {
             | "edit.indent" | "edit.outdent" | "edit.indentLine" | "edit.deleteLine" | "edit.moveLineUp" | "edit.moveLineDown"
             | "edit.duplicateLineUp" | "edit.duplicateLineDown" | "edit.toggleComment" | "edit.addComment" | "edit.removeComment"
             | "edit.trimWhitespace" => self.run_edit(id, ctx),
-            "app.help" => self.modal = Some(Modal::Palette { query: String::new(), selected: 0 }),
+            "app.help" => self.modal = Some(Modal::Help),
             "ai.newAgent" | "ai.run" => {
                 self.ai_visible = true;
                 self.ai.open_menu();
@@ -487,24 +522,6 @@ impl CopaneApp {
         }
     }
 
-    fn request_quit(&mut self, ctx: &egui::Context) {
-        if self.buffers.has_dirty() {
-            let n = self.buffers.list().iter().filter(|b| b.dirty()).count();
-            self.modal = Some(Modal::Confirm {
-                title: format!("{n} file{} with unsaved changes", if n == 1 { "" } else { "s" }),
-                body: "Save them before quitting?".into(),
-                options: vec![
-                    ("Save all and quit".into(), ConfirmAction::SaveAllQuit),
-                    ("Quit without saving".into(), ConfirmAction::Quit),
-                    ("Cancel".into(), ConfirmAction::Cancel),
-                ],
-            });
-        } else {
-            self.allow_close = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-
     fn confirm(&mut self, action: ConfirmAction, ctx: &egui::Context) {
         self.modal = None;
         match action {
@@ -513,34 +530,21 @@ impl CopaneApp {
                 Err(e) => self.notify(e.to_string(), NoticeKind::Error),
             },
             ConfirmAction::DiscardClose(id) => self.buffers.close(id),
-            ConfirmAction::SaveAllQuit => {
+            ConfirmAction::SaveAllLeave(how) => {
                 let errs = self.save_all_buffers();
                 if let Some((p, e)) = errs.into_iter().next() {
                     self.notify(format!("{p}: {e}"), NoticeKind::Error);
                 } else {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.leave_now(how, ctx);
                 }
             }
-            ConfirmAction::Quit => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            ConfirmAction::Leave(how) => self.leave_now(how, ctx),
             ConfirmAction::Cancel => {}
             ConfirmAction::Publish(b) => self.publish(b),
             ConfirmAction::ForceDeleteBranch(b) => self.force_delete_branch(b),
         }
     }
 
-    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
-        if self.buffers.has_dirty() {
-            self.notify("Save or close unsaved files before switching folders", NoticeKind::Warn);
-            return;
-        }
-        if let Some(dir) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
-            self.switch_root(dir, ctx);
-        }
-    }
 
     fn switch_root(&mut self, root: PathBuf, ctx: &egui::Context) {
         self.tree = TreeModel::new(&root, self.config.tree.show_ignored);
@@ -556,7 +560,9 @@ impl CopaneApp {
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&root, &self.config, ctx);
         self.root = root;
-        self.focus = Focus::Tree;
+        duet_core::state::record_recent(&self.root);
+        self.focus = if self.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };
+        self.restore_recovery();
     }
 
     // ---- input routing ----
@@ -1017,6 +1023,24 @@ impl CopaneApp {
                             close = true;
                         }
                     }
+                    Modal::Help => {
+                        ui.set_width((ctx.content_rect().width() - 80.0).min(1100.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Keyboard shortcuts").strong().size(15.0));
+                            ui.label(RichText::new("Esc to close").size(11.5).color(c(col::DIM)));
+                        });
+                        ui.add_space(6.0);
+                        self.help_ui(ui);
+                        if enter {
+                            close = true;
+                        }
+                    }
+                    Modal::Info { text } => {
+                        ui.label(RichText::new(text.as_str()).font(egui::FontId::monospace(12.5)));
+                        if enter {
+                            close = true;
+                        }
+                    }
                     Modal::Rename { text, path, at } => {
                         if self.rename_ui(ui, text, path, *at, enter) {
                             close = true;
@@ -1168,13 +1192,34 @@ fn reveal_in_os(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
 }
 
+impl CopaneApp {
+    /// Open Recent Folder: the welcome page over everything; picking a folder switches to it.
+    fn recent_page_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut page) = self.recent_page.take() else { return };
+        let keys = self.modal.is_none();
+        let mut act = None;
+        egui::Area::new(egui::Id::unique("duet-recent-page")).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+            let r = ctx.content_rect();
+            ui.set_min_size(r.size());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                act = page.ui(ui, env!("CARGO_PKG_VERSION"), keys);
+            });
+        });
+        match act {
+            Some(crate::welcome::WelcomeAction::Open(p)) => self.leave(Leave::Folder(p), ctx),
+            Some(crate::welcome::WelcomeAction::Quit) => {}
+            None => self.recent_page = Some(page),
+        }
+    }
+}
+
 impl eframe::App for CopaneApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Closing the window with unsaved files asks first.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.buffers.has_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_quit(&ctx);
+            self.leave(Leave::Quit, &ctx);
         }
         self.handle_fs_changes();
         self.review_tick(&ctx);
@@ -1201,7 +1246,7 @@ impl eframe::App for CopaneApp {
             self.title = title;
         }
 
-        let events = if self.modal.is_none() { self.route_keys(&ctx) } else { vec![] };
+        let events = if self.modal.is_none() && self.recent_page.is_none() { self.route_keys(&ctx) } else { vec![] };
         if self.focus == Focus::Tree && self.modal.is_none() {
             self.tree_keys(&events);
         }
@@ -1226,15 +1271,23 @@ impl eframe::App for CopaneApp {
         let show_ai = self.ai_visible && self.maximized != Some(Focus::Editor);
         let show_editor = self.maximized != Some(Focus::Ai);
         let panel = Frame::new().fill(c(col::PANEL_BG));
+        let mut tree_w = None;
+        let mut ai_w = None;
         if show_tree {
-            egui::Panel::left("tree").resizable(true).default_size(260.0).size_range(180.0..=600.0).frame(panel).show(ui, |ui| self.sidebar(ui));
+            let w = self.layout.tree_width.unwrap_or(260.0);
+            let r = egui::Panel::left("tree").resizable(true).default_size(w).size_range(180.0..=600.0).frame(panel).show(ui, |ui| self.sidebar(ui));
+            tree_w = Some(r.response.rect.width());
         }
         if show_ai {
             let w = ui.available_width();
             let p = egui::Panel::right("ai").resizable(true).frame(panel);
-            let p = if show_editor { p.default_size(w * 0.42) } else { p.exact_size(w) };
-            p.show(ui, |ui| self.ai_panel(ui, &ai_events));
+            let p = if show_editor { p.default_size(self.layout.ai_width.unwrap_or(w * 0.42)) } else { p.exact_size(w) };
+            let r = p.show(ui, |ui| self.ai_panel(ui, &ai_events));
+            if show_editor {
+                ai_w = Some(r.response.rect.width());
+            }
         }
+        self.note_widths(&ctx, tree_w, ai_w);
         if show_editor {
             egui::CentralPanel::default().frame(Frame::new().fill(c(col::BG))).show(ui, |ui| self.editor_area(ui, &editor_events));
         }
@@ -1250,6 +1303,7 @@ impl eframe::App for CopaneApp {
             self.lsp_popups(&ctx, caret);
         }
         self.toasts(&ctx);
+        self.recent_page_ui(&ctx);
         self.modal_ui(&ctx);
     }
 }

@@ -125,10 +125,53 @@ undo of a single change from the turns dialog (the peek does that per file).
   symbols in file / project, Ctrl+K F sends the problems to the AI. Checked with clangd.
   Not ported: Prettier / bun fmt as formatters (the server formats).
 
-### Phase 8: the rest
-- Markdown preview, image tabs (GIF), welcome page + recent folders, layout / session restore,
-  VS Code settings import, project search & replace panel, help modal, resources in status bar,
+### Phase 8: the rest (in progress)
+- Markdown preview, image tabs (GIF), welcome page + recent folders, layout / restart restore,
+  project search & replace panel, help modal, resources in status bar,
   auto-update + packaging (`.app` bundle, AppImage, Windows installer), CI.
+- VS Code settings import: dropped (decided 2026-12-09: Duet takes nothing from VS Code).
+- Done: welcome page (startup without a folder, and Ctrl+Alt+O over the editor; recent folders
+  with branch and age, home / `/` warning, Delete forgets); quit / restart / switch folder ask
+  Save all / Discard / Cancel; restart brings back the folder and tabs; pane widths in
+  `layout.json`; unsaved work backed up after an internal error and restored next start;
+  keyboard shortcuts dialog; resource use in the status bar (click for the breakdown);
+  `duet-core::project_search` (search / replace engine, UI to come); `duet-core::state`;
+  packaging scripts and CI / release workflows (`docs/PACKAGING.md`).
+- To do: search panel UI, Markdown preview, image tabs, auto-update; AI tabs in the restart
+  state; a perf test (`perf_*`) for CI.
+
+### Phase 9: behaviour parity with copane
+Every function and behaviour must match copane (user requirement, 2026-12-09); the redesign
+changes looks only. An audit (2026-12-09) found these gaps, in priority order:
+1. Saving: refuse to overwrite a file changed on disk (Overwrite / Compare / Cancel), control
+   character prompt, save-all and save-before-AI skip conflicted buffers.
+2. File tree operations: new file / folder (`a`, `A`, `/` makes folders), rename (`r`, F2),
+   delete (Del, confirm), drag-move, Esc, Shift+Alt+R; single click keeps tree focus,
+   double-click focuses the editor; opening jumps to the first AI change.
+3. Context menus: tree (new, rename, delete, reveal, copy path / relative path, send to AI,
+   review / accept AI changes, open preview) and editor (definition, references, quick fix,
+   cut / copy / paste / select all, send to AI, explain, fix bugs, write tests, preview).
+4. Formatter chain: `editor.formatter` auto | prettier | bun | lsp, with copane's notices; the
+   same chain on save.
+5. Indent unit detection (tabs vs spaces, width 2–8) for Tab, Enter, indent / outdent, guides.
+6. Navigation history (`nav.back` / `nav.forward`), recorded on every jump.
+7. Ask-AI actions type the prompt without submitting, copane's wording; quick fix offers
+   "Ask AI to fix".
+8. Committing accepts AI changes (review follows git).
+9. Ctrl+P `@` / `#` / `:` modes, recent files first, `ctrl+o` symbols, regex symbol fallback.
+10. Mouse: Ctrl/Alt-click definition, gutter click / drag selects lines, marker click peeks,
+    middle-click closes tabs, wheel over tabs cycles.
+11. AI pane: copy on mouse release, clicks forwarded to the CLI, the last agent can't be closed,
+    trust question pulls focus, a shell exiting 0 closes its tab, dev server restart button.
+12. Worktree agents and the merge dialog (`ai.mergeAgent`).
+13. Source control: "stage all and commit?", discard all, row menu, keyboard navigation,
+    branch delete confirm, save before switching, history with diff pane, `y` copies sha.
+14. Unused config keys: autocomplete, parameterHints, editor.startHidden, copyOnSelect,
+    smoothScrolling, git.scanDepth / detectSubmodules (multi-repo).
+15. Smaller: tab close picks the right neighbour, reopen-closed notices, "Saved" / "Copied"
+    notices, status bar branch click opens source control, breadcrumbs symbol path, extra
+    grammars (SCSS, Vue, Svelte, Astro, nginx, Dockerfile, SQL, Zig), `app.reportProblem`,
+    `ai.run` shows only dev servers, Turns dialog with three columns and `r`.
 
 ## Porting rules
 - Behaviour, key bindings and config keys follow copane; the README of copane is the spec.

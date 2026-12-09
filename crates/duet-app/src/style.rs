@@ -109,6 +109,7 @@ pub mod icon {
     pub const WARNING: &str = "\u{ea6c}";
     pub const ERROR: &str = "\u{ea87}";
     pub const FOLDER: &str = "\u{ea83}";
+    pub const PULSE: &str = "\u{eb31}";
 }
 
 // ---- shared widgets ----

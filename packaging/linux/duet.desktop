@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Duet
+GenericName=Code Editor
+Comment=Code editor with an AI coding CLI beside it
+Exec=duet %f
+Icon=duet
+Terminal=false
+Categories=Development;TextEditor;IDE;
+MimeType=text/plain;inode/directory;
+Keywords=editor;code;ai;claude;terminal;
+StartupNotify=true
+StartupWMClass=Duet

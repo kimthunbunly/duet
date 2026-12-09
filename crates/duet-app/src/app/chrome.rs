@@ -335,6 +335,7 @@ impl CopaneApp {
     // ---- status bar and toasts ----
 
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut info: Option<String> = None;
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c(col::DIVIDER)));
         let mut cmd: Option<&'static str> = None;
@@ -384,6 +385,12 @@ impl CopaneApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
+                // Duet plus the language servers, agents and terminals it started; click for each one's share.
+                if let Some(u) = self.resources.as_ref().and_then(|r| r.latest())
+                    && item(ui, small(super::workspace::usage_text(&u), col::HEADER_FG), "CPU and memory of Duet and what it started")
+                {
+                    info = Some(super::workspace::describe_usage(&u));
+                }
                 let Some(b) = self.buffers.active() else { return };
                 let servers = self.lsp_status();
                 if !servers.is_empty() {
@@ -421,6 +428,9 @@ impl CopaneApp {
                 }
             });
         });
+        if let Some(text) = info {
+            self.modal = Some(super::Modal::Info { text });
+        }
         if let Some(id) = cmd {
             self.run(id, &ui.ctx().clone());
         }

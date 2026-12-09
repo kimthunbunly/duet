@@ -1,0 +1,108 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching crates/duet-app/Cargo.toml's version) to build and publish binaries.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One macOS job builds both architectures and joins them with lipo (universal binary).
+          - { target: darwin-universal, os: macos-latest }
+          # Oldest supported Ubuntu runner: the binary links the oldest glibc, so it runs on more distros.
+          - { target: linux-x64, os: ubuntu-22.04 }
+          - { target: windows-x64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/duet-app/Cargo.toml | head -n 1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != crates/duet-app/Cargo.toml v$v"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'darwin-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev
+
+      - name: Build (macOS universal)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p duet-app --target aarch64-apple-darwin
+          cargo build --release -p duet-app --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/duet \
+            target/aarch64-apple-darwin/release/duet target/x86_64-apple-darwin/release/duet
+          lipo -info target/universal/duet
+          ./target/universal/duet --version
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          DUET_BIN=target/universal/duet OUT_DIR=target/universal scripts/bundle-macos.sh
+          # ditto keeps the bundle's signature and permissions intact.
+          ditto -c -k --keepParent target/universal/Duet.app "duet-${{ matrix.target }}-app.zip"
+          mkdir -p out/duet
+          cp target/universal/duet out/duet/
+          tar -C out -czf "duet-${{ matrix.target }}.tar.gz" duet
+
+      - name: Build (Linux, Windows)
+        if: runner.os != 'macOS'
+        run: cargo build --release -p duet-app
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/duet --version
+          mkdir -p out/duet
+          cp target/release/duet packaging/linux/duet.desktop out/duet/
+          cp packaging/icon.png out/duet/duet.png
+          tar -C out -czf "duet-${{ matrix.target }}.tar.gz" duet
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          ./target/release/duet.exe --version
+          mkdir -p out/duet
+          cp target/release/duet.exe out/duet/
+          (cd out && 7z a -tzip "../duet-${{ matrix.target }}.zip" duet)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: duet-${{ matrix.target }}
+          path: |
+            duet-${{ matrix.target }}*.tar.gz
+            duet-${{ matrix.target }}*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum duet-* > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes duet-* SHA256SUMS

@@ -96,7 +96,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("edit.redo", "Redo"),
     ("app.palette", "Command palette"),
     ("app.openConfig", "Open settings (JSON)"),
-    ("app.importVSCode", "Import VS Code settings (word wrap, format on save, ...)"),
     ("app.help", "Keyboard shortcuts"),
     ("ai.sendContext", "Send file / selection to AI"),
     ("ai.explain", "AI: explain this code"),
@@ -135,7 +134,7 @@ pub fn exists(id: &str) -> bool {
 mod tests {
     #[test]
     fn has_all() {
-        assert!(super::COMMANDS.len() >= 119);
+        assert!(super::COMMANDS.len() >= 118);
         assert_eq!(super::title("app.quit"), Some("Quit"));
         assert_eq!(super::title("ai.acceptAll"), Some("AI edits: accept everything (all files)"));
     }

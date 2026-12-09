@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 arboard = "3.7.0"
+dirs = "7.0.0"
 duet-core = { path = "../duet-core" }
 duet-lsp = { path = "../duet-lsp" }
 duet-syntax = { version = "0.1.0", path = "../duet-syntax" }
@@ -14,6 +15,7 @@ eframe = "0.38.0"
 egui = "0.38.0"
 notify = "9.0.0"
 rfd = "0.18.0"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [[bin]]
 name = "duet"
