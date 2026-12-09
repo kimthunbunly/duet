@@ -181,6 +181,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([720.0, 400.0])
             .with_title("Duet")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icon.png")).unwrap_or_default())
             .with_fullsize_content_view(true)
             .with_title_shown(false)
             .with_titlebar_shown(false),

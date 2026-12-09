@@ -58,10 +58,10 @@ a second) on each Finder launch. Started from a terminal (stdin is a tty), the l
 
 ## The icon
 
-`packaging/icon.png` (1024 px) is a placeholder drawn by `scripts/make-icon.py` (Python standard
-library only): a dark rounded square with two overlapping circles, clay `#d77757` and purple
-`#af87ff`. Re-run the script after changing it; `bundle-macos.sh` makes the `.icns` with `sips`
-and `iconutil`.
+`packaging/icon.png` (1024 px) is drawn by `scripts/make-icon.py` (needs Pillow): a dark
+rounded square with a clay `<` and a purple `>` and a light text cursor between them (code, by
+you and the AI). The app also uses it as its window icon. Re-run the script after changing it;
+`bundle-macos.sh` makes the `.icns` with `sips` and `iconutil`.
 
 ## CI
 
