@@ -371,22 +371,6 @@ impl CopaneApp {
         self.rv.reveal = true;
     }
 
-    /// Next / previous merge conflict (git changes join these in phase 6).
-    pub(super) fn goto_conflict(&mut self, dir: isize) {
-        let list = self.conflicts_of_active();
-        let Some(b) = self.buffers.active_mut() else { return };
-        let line = b.text.pos_to_line_col(b.text.primary().head).0;
-        let target = if dir > 0 { list.iter().find(|c| c.start > line).or(list.first()) } else { list.iter().rev().find(|c| c.end < line).or(list.last()) };
-        match target {
-            Some(cf) => {
-                let pos = b.text.line_col_to_pos(cf.start, 0);
-                b.text.set_caret(pos);
-                self.rv.reveal = true;
-            }
-            None => self.notify("No changes or merge conflicts in this file", NoticeKind::Info),
-        }
-    }
-
     /// Above a file with merge conflicts: the one at the caret and what to do with it.
     pub(super) fn conflict_bar(&mut self, ui: &mut egui::Ui) {
         let list = self.conflicts_of_active();

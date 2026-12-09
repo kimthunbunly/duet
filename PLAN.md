@@ -101,10 +101,17 @@ violet gutter marks, Alt+N / Ctrl+Alt+V peek with a accept / r undo / ↑↓, ac
 tree marks, reload flash, turns dialog, Ctrl+K D. Deferred: Ctrl+K F (needs LSP, phase 7);
 undo of a single change from the turns dialog (the peek does that per file).
 
-### Phase 6: git (port of `git/`, `files/gitStatus.ts`)
+### Phase 6: git (port of `git/`, `files/gitStatus.ts`) ✅
 - Status in tree + gutter change markers, source control panel (stage / unstage hunks, commit, push,
   AI commit message), blame (status bar, inline, column), file history, branches, conflict resolution,
   multi-repo scan.
+- Done: every git command runs on a thread (`app/git.rs`); status refreshes on file changes, after
+  each git command and every 4 s. Tree letters + coloured names, gutter bars against the index,
+  Alt+H change peek (s stage, r revert), next/previous change joins hunks and conflicts. Sidebar
+  Files | Changes tab: stage / unstage / discard per file and per hunk, commit + amend, AI message
+  via `claude -p`, pull / push (offers to publish a branch without upstream). Blame in the status
+  bar, inline and as a column (Alt+B); history and branch dialogs. Multi-repo scan is deferred:
+  Duet follows the open folder's repository.
 
 ### Phase 7: language servers (port of `lsp/`)
 - Server per language / package, diagnostics + Problems, completion, hover, signature help,

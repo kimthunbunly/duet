@@ -3,6 +3,7 @@
 //! `app/workspace.ts`, `keymap/appKeymap.ts` and the matching parts of `keymap/commands.ts`.
 
 mod editing;
+mod git;
 mod review;
 
 use crate::ai_pane::AiPane;
@@ -31,13 +32,15 @@ pub enum Focus {
     Ai,
     /// The find bar's fields.
     Find,
+    /// The source control panel (its commit message).
+    Scm,
 }
 
 impl Focus {
     fn layer(self) -> Layer {
         match self {
             Focus::Tree => Layer::Tree,
-            Focus::Editor | Focus::Find => Layer::Editor,
+            Focus::Editor | Focus::Find | Focus::Scm => Layer::Editor,
             Focus::Ai => Layer::Ai,
         }
     }
@@ -63,6 +66,8 @@ enum ConfirmAction {
     SaveAllQuit,
     Quit,
     Cancel,
+    Publish(String),
+    ForceDeleteBranch(String),
 }
 
 enum Modal {
@@ -72,6 +77,8 @@ enum Modal {
     Confirm { title: String, body: String, options: Vec<(String, ConfirmAction)> },
     Turns { selected: usize, rows: Vec<review::TurnRow> },
     Compare { title: String, rows: Vec<(char, String)> },
+    History { title: String, path: Option<PathBuf>, entries: Vec<duet_core::git::LogEntry>, selected: usize },
+    Branches { query: String, selected: usize, list: Vec<duet_core::git::Branch>, delete: bool },
 }
 
 /// The project file list for Ctrl+P, built on a background thread.
@@ -105,6 +112,7 @@ pub struct CopaneApp {
     /// The turns dialog asked once about files edited since: the next undo goes ahead.
     confirm_turn_undo: bool,
     ed: editing::EditorState,
+    git: git::GitState,
 }
 
 impl CopaneApp {
@@ -120,6 +128,7 @@ impl CopaneApp {
             rv: review::ReviewState::new(&root),
             confirm_turn_undo: false,
             ed: editing::EditorState::new(&cc.egui_ctx, wrap),
+            git: git::GitState::new(&root, &cc.egui_ctx),
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -315,8 +324,6 @@ impl CopaneApp {
             "conflict.acceptCurrent" => self.accept_conflict(duet_core::conflicts::Side::Current),
             "conflict.acceptIncoming" => self.accept_conflict(duet_core::conflicts::Side::Incoming),
             "conflict.acceptBoth" => self.accept_conflict(duet_core::conflicts::Side::Both),
-            "git.nextChange" => self.goto_conflict(1),
-            "git.prevChange" => self.goto_conflict(-1),
             "ai.nextChange" => self.goto_ai_change(1),
             "ai.prevChange" => self.goto_ai_change(-1),
             "ai.acceptChange" => self.accept_change(),
@@ -352,6 +359,7 @@ impl CopaneApp {
                 }
                 None => self.notify("No terminal shows an error", NoticeKind::Info),
             },
+            other if self.git_command(other) => {}
             other => {
                 let title = commands::title(other).unwrap_or(other);
                 self.notify(format!("\"{title}\" is not ported yet (see PLAN.md)"), NoticeKind::Info);
@@ -496,6 +504,8 @@ impl CopaneApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ConfirmAction::Cancel => {}
+            ConfirmAction::Publish(b) => self.publish(b),
+            ConfirmAction::ForceDeleteBranch(b) => self.force_delete_branch(b),
         }
     }
 
@@ -519,6 +529,7 @@ impl CopaneApp {
         let old = self.root.clone();
         self.rv.save_now(&old);
         self.rv = review::ReviewState::new(&root);
+        self.git = git::GitState::new(&root, ctx);
         self.root = root;
         self.focus = Focus::Tree;
     }
@@ -646,6 +657,7 @@ impl CopaneApp {
         if self.tree.on_fs_changes(&paths) {
             self.forget_file_list();
         }
+        self.git.refresh();
         self.record_turn_changes(&paths);
         let mut reloaded = vec![];
         for p in &paths {
@@ -678,6 +690,7 @@ impl CopaneApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mut review_clicked = false;
+        let mut branch_clicked = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(6.0);
             if let Some((k, _)) = &self.pending_chord {
@@ -689,6 +702,8 @@ impl CopaneApp {
                     NoticeKind::Error => col::ERROR,
                 };
                 ui.label(RichText::new(&n.text).color(c(color)));
+            } else if let Some(bl) = self.blame_status() {
+                ui.label(RichText::new(bl).color(c(col::DIM)));
             } else {
                 ui.label(RichText::new(crate::short_root(&self.root)).color(c(col::DIM)));
             }
@@ -699,6 +714,18 @@ impl CopaneApp {
                     let label = format!("{}  {n} file{} to review", review::AI_MARK, if n == 1 { "" } else { "s" });
                     if ui.add(egui::Label::new(RichText::new(label).color(c(col::AI_EDIT))).sense(Sense::click())).clicked() {
                         review_clicked = true;
+                    }
+                }
+                if let Some(br) = &self.git.branch {
+                    let mut label = format!("\u{e725} {}", br.name);
+                    if br.ahead > 0 {
+                        label.push_str(&format!(" ↑{}", br.ahead));
+                    }
+                    if br.behind > 0 {
+                        label.push_str(&format!(" ↓{}", br.behind));
+                    }
+                    if ui.add(egui::Label::new(RichText::new(label).color(c(col::DIM))).sense(Sense::click())).on_hover_text("Switch branch").clicked() {
+                        branch_clicked = true;
                     }
                 }
                 if let Some(b) = self.buffers.active() {
@@ -720,11 +747,19 @@ impl CopaneApp {
         if review_clicked {
             self.run("ai.nextChange", ui.ctx());
         }
+        if branch_clicked {
+            self.run("git.branches", ui.ctx());
+        }
     }
 
     fn tree_panel(&mut self, ui: &mut egui::Ui) {
         let focused = self.focus == Focus::Tree;
         header(ui, &self.root.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default(), focused);
+        self.sidebar_tabs(ui);
+        if self.git.repo.is_some() && self.git.sidebar == git::Sidebar::Changes {
+            self.scm_panel(ui);
+            return;
+        }
         let row_h = 22.0;
         let style = self.config.tree.icons;
         let selected = self.tree.selected.clone();
@@ -755,16 +790,25 @@ impl CopaneApp {
                     ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, icon.glyph, FontId::monospace(14.0), color);
                     x += 20.0;
                 }
+                let gm = self.git.mark(&r.entry.path, r.entry.is_dir);
                 let color = if r.entry.ignored {
                     c(col::IGNORED_FG)
+                } else if let Some(m) = gm {
+                    git::mark_color(m)
                 } else if is_open {
                     c(col::ACCENT)
                 } else {
                     c(col::TEXT)
                 };
                 ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, &r.entry.name, font, color);
+                let mut right = rect.right() - 12.0;
                 if let Some((mark, mc)) = self.tree_mark(&r.entry.path, r.entry.is_dir, &editing) {
-                    ui.painter().text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, mark, FontId::proportional(12.0), mc);
+                    ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, mark, FontId::proportional(12.0), mc);
+                    right -= 16.0;
+                }
+                if let Some(m) = gm {
+                    let label = if r.entry.is_dir { "•".to_string() } else { m.to_string() };
+                    ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, label, FontId::monospace(12.0), git::mark_color(m));
                 }
                 if resp.clicked() {
                     clicked = Some((i, false));
@@ -882,6 +926,7 @@ impl CopaneApp {
         let cfg = self.config.editor.clone();
         let mut decor = self.decorations();
         self.editing_decorations(&mut decor);
+        self.git_decorations(&mut decor);
         let reveal = std::mem::take(&mut self.rv.reveal);
         let wrap = self.ed.wrap;
         let Some(b) = self.buffers.active_mut() else { return };
@@ -1026,6 +1071,12 @@ impl CopaneApp {
                         }
                     }
                     Modal::Compare { title, rows } => editing::compare_ui(ui, title, rows),
+                    Modal::History { title, path, entries, selected } => self.history_ui(ui, title, path, entries, selected, up, down, enter),
+                    Modal::Branches { query, selected, list, delete } => {
+                        if self.branches_ui(ui, query, selected, list, *delete, up, down, enter) {
+                            close = true;
+                        }
+                    }
                     Modal::Turns { selected, rows } => {
                         if self.turns_ui(ui, selected, rows, up, down, enter) {
                             close = true;
@@ -1165,6 +1216,7 @@ impl eframe::App for CopaneApp {
         self.handle_fs_changes();
         self.review_tick(&ctx);
         self.syntax_tick();
+        self.git_tick();
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
             let root = self.root.clone();
             self.rv.save_now(&root);
@@ -1189,9 +1241,12 @@ impl eframe::App for CopaneApp {
             self.tree_keys(&events);
         }
         let (editor_events, ai_events) = match self.focus {
-            Focus::Editor => (self.peek_keys(events, &ctx), vec![]),
+            Focus::Editor => {
+                let ev = self.peek_keys(events, &ctx);
+                (self.git_peek_keys(ev, &ctx), vec![])
+            }
             Focus::Ai => (vec![], events),
-            Focus::Tree | Focus::Find => (vec![], vec![]),
+            Focus::Tree | Focus::Find | Focus::Scm => (vec![], vec![]),
         };
 
         let status = Frame::new().fill(c(col::STATUS_BG));

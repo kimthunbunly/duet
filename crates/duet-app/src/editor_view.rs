@@ -14,6 +14,8 @@ use duet_core::text::{EditKind, Selection, TextBuffer};
 use duet_core::theme::{Rgba, syntax_style, ui as col};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Event, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use duet_core::git::LineChange;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const TAB: usize = 4;
@@ -82,6 +84,8 @@ impl Metrics {
 }
 
 const CLOSERS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
+/// Width of the blame column, in characters.
+pub const BLAME_COLS: usize = 26;
 const BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
 
 /// Background of a conflict's current side, its incoming side, and its marker lines.
@@ -104,6 +108,12 @@ pub struct Decorations {
     pub find_current: Option<usize>,
     /// Merge-conflict blocks in the file.
     pub conflicts: Vec<Conflict>,
+    /// Lines changed against the git index.
+    pub git: Option<Arc<HashMap<usize, LineChange>>>,
+    /// Who last changed the caret line, drawn after its end.
+    pub inline_blame: Option<(usize, String)>,
+    /// The blame column (Alt+B): a label per line.
+    pub blame_column: Option<Arc<Vec<String>>>,
 }
 
 pub struct Peek {
@@ -238,7 +248,8 @@ impl EditorView<'_> {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let digits = buf.text.len_lines().to_string().len().max(3);
-        let gutter_w = (digits as f32 + 3.0) * m.char_w;
+        let blame_w = if self.decor.blame_column.is_some() { BLAME_COLS as f32 * m.char_w } else { 0.0 };
+        let gutter_w = (digits as f32 + 3.0) * m.char_w + blame_w;
         let text_left = rect.left() + gutter_w;
         let text_rect = Rect::from_min_max(pos2(text_left, rect.top()), rect.max);
         let rows_visible = (rect.height() / m.line_h).floor().max(1.0) as usize;
@@ -465,12 +476,51 @@ impl EditorView<'_> {
                     painter.rect_filled(Rect::from_min_size(pos2(rect.left() + 2.0, y), vec2(3.0, m.line_h)), 0.0, c(col::AI_EDIT));
                 }
             }
+            // Git change marker, at the gutter's right edge.
+            if let Some(g) = &self.decor.git
+                && let Some(ch) = g.get(&line)
+            {
+                let x = text_left - 5.0;
+                match ch {
+                    LineChange::Add => {
+                        painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(3.0, m.line_h)), 0.0, c(col::GIT_ADD));
+                    }
+                    LineChange::Mod => {
+                        painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(3.0, m.line_h)), 0.0, c(col::GIT_MOD));
+                    }
+                    LineChange::Del if start == 0 => {
+                        let pts = vec![pos2(x - 2.0, y - 3.0), pos2(x + 4.0, y), pos2(x - 2.0, y + 3.0)];
+                        painter.add(egui::Shape::convex_polygon(pts, c(col::GIT_DEL), Stroke::NONE));
+                    }
+                    LineChange::Del => {}
+                }
+            }
             // Text.
             let ty = y + (m.line_h - m.font.size) / 2.0 - 1.0;
             let spans = hl.as_ref().and_then(|h| h.get(line)).map(Vec::as_slice).unwrap_or(&[]);
             let job = row_job(&text, start, end, spans, &m);
             let galley = ui.fonts_mut(|f| f.layout_job(job));
             text_painter.galley(pos2(text_left - buf.scroll.0, ty), galley, c(col::TEXT));
+            if let Some(bc) = &self.decor.blame_column
+                && start == 0
+                && let Some(label) = bc.get(line)
+            {
+                let small = FontId::monospace(m.font.size * 0.85);
+                painter.with_clip_rect(Rect::from_min_size(pos2(rect.left(), y), vec2(blame_w - m.char_w, m.line_h))).text(
+                    pos2(rect.left() + m.char_w * 0.5, y + m.line_h / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    small,
+                    c(col::INLINE_BLAME),
+                );
+            }
+            if let Some((bl, text_b)) = &self.decor.inline_blame
+                && *bl == line
+                && end == t.line_len(line)
+            {
+                let x = x_of(&text, start, end) + m.char_w * 3.0;
+                text_painter.text(pos2(x, ty), egui::Align2::LEFT_TOP, text_b, FontId::proportional(m.font.size * 0.9), c(col::INLINE_BLAME));
+            }
             if start > 0 {
                 // A wrapped row: a faint mark in the gutter.
                 painter.text(pos2(text_left - m.char_w * 1.5, ty), egui::Align2::RIGHT_TOP, "↪", m.font.clone(), c(col::INDENT_GUIDE));

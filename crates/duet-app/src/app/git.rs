@@ -1,0 +1,1099 @@
+//! Git in the app (copane's `files/gitStatus.ts`, `git/SourceControlPanel.tsx`, `hunkActions.ts`,
+//! `blame.ts`, `InlineBlame.tsx`, `BlameColumn.tsx`, `HistoryModal.tsx`, `BranchPicker.tsx`).
+//! Every git command runs on a thread; results come back as [`Msg`]s drained each frame.
+
+use super::{ConfirmAction, CopaneApp, Focus, Modal, NoticeKind};
+use crate::editor_view::{Decorations, Peek};
+use crate::style::c;
+use duet_core::buffers::BufferId;
+use duet_core::diff::{Hunk, apply_hunk, hunk_at, hunks, revert_hunk};
+use duet_core::git::{
+    BlameLine, Branch, BranchInfo, GitRepo, HunkMode, LineChange, LogEntry, NOT_COMMITTED, StatusEntry, ago, describe_blame, diff_hunks, line_changes, mark_for, mark_rank,
+};
+use duet_core::theme::ui as col;
+use egui::{Color32, Frame, Key, Margin, Modifiers, RichText, Sense, vec2};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+type Blame = Arc<Vec<Option<Arc<BlameLine>>>>;
+type Changes = Arc<HashMap<usize, LineChange>>;
+/// A deferred panel action: the panel borrows the app while it draws.
+type Action = Option<Box<dyn FnOnce(&mut CopaneApp)>>;
+
+pub enum Msg {
+    Status(Option<(Option<BranchInfo>, Vec<StatusEntry>)>),
+    Base(PathBuf, Option<String>),
+    Blame(PathBuf, u64, Blame),
+    Diff { path: PathBuf, staged: bool, text: String },
+    Done { result: Result<String, String> },
+    Numstat(HashMap<(PathBuf, bool), (usize, usize)>),
+    Published(String),
+    NeedsUpstream(String),
+    CommitMessage(Result<String, String>),
+    Committed(Result<String, String>),
+    Log { title: String, path: Option<PathBuf>, entries: Vec<LogEntry> },
+    Show { title: String, text: String },
+    Branches { list: Vec<Branch>, delete: bool },
+    DeleteFailed { name: String, error: String, unmerged: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sidebar {
+    Files,
+    Changes,
+}
+
+/// The source control panel's own state.
+#[derive(Default)]
+pub struct Panel {
+    pub message: String,
+    pub amend: bool,
+    /// The file whose diff shows: (path, staged side).
+    pub selected: Option<(PathBuf, bool)>,
+    pub diff: Option<(PathBuf, bool, String)>,
+    pub busy: Option<String>,
+    /// Discard asks twice.
+    confirm_discard: Option<PathBuf>,
+    /// Put the keyboard in the message box on the next frame.
+    pub focus_message: bool,
+}
+
+pub struct GitState {
+    pub repo: Option<GitRepo>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+    pub branch: Option<BranchInfo>,
+    pub entries: Vec<StatusEntry>,
+    marks: HashMap<PathBuf, char>,
+    dir_marks: HashMap<PathBuf, char>,
+    numstat: HashMap<(PathBuf, bool), (usize, usize)>,
+    status_inflight: bool,
+    last_status: Instant,
+    refresh_at: Option<Instant>,
+    /// Index text per path (None: not in the index), refetched after each status.
+    bases: HashMap<PathBuf, Option<Arc<String>>>,
+    base_wanted: Option<PathBuf>,
+    base_gen: u64,
+    /// Line changes per buffer, by (text version, base generation).
+    changes: HashMap<BufferId, (u64, u64, Changes)>,
+    blames: HashMap<PathBuf, (u64, Blame)>,
+    blame_wanted: Option<(PathBuf, u64, Instant)>,
+    blame_inflight: bool,
+    pub file_blame: bool,
+    pub sidebar: Sidebar,
+    pub panel: Panel,
+    /// The git change peek (Alt+H).
+    pub peek: Option<BufferId>,
+}
+
+impl GitState {
+    pub fn new(root: &Path, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            repo: GitRepo::discover(root),
+            tx,
+            rx,
+            ctx: ctx.clone(),
+            branch: None,
+            entries: vec![],
+            marks: HashMap::new(),
+            dir_marks: HashMap::new(),
+            numstat: HashMap::new(),
+            status_inflight: false,
+            last_status: Instant::now() - Duration::from_secs(60),
+            refresh_at: Some(Instant::now()),
+            bases: HashMap::new(),
+            base_wanted: None,
+            base_gen: 0,
+            changes: HashMap::new(),
+            blames: HashMap::new(),
+            blame_wanted: None,
+            blame_inflight: false,
+            file_blame: false,
+            sidebar: Sidebar::Files,
+            panel: Panel::default(),
+            peek: None,
+        }
+    }
+
+    /// Run `f` with the repo on a thread; its message comes back through `tick`.
+    fn bg(&self, f: impl FnOnce(&GitRepo) -> Msg + Send + 'static) {
+        let Some(repo) = self.repo.clone() else { return };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f(&repo));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Ask for a status soon (files changed, a git command ran).
+    pub fn refresh(&mut self) {
+        self.refresh_at.get_or_insert(Instant::now() + Duration::from_millis(300));
+    }
+
+    pub fn mark(&self, path: &Path, is_dir: bool) -> Option<char> {
+        if is_dir { self.dir_marks.get(path).copied() } else { self.marks.get(path).copied() }
+    }
+
+    pub fn changed_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn base(&self, path: &Path) -> Option<Arc<String>> {
+        self.bases.get(path).cloned().flatten()
+    }
+}
+
+pub fn mark_color(m: char) -> Color32 {
+    match m {
+        'M' => c(col::GIT_MOD),
+        'A' | 'U' => c(col::GIT_ADD),
+        'D' | '!' => c(col::GIT_DEL),
+        'R' => c(col::ICON_BLUE),
+        _ => c(col::DIM),
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn short_ago(time: i64, now: i64) -> String {
+    let s = (now - time).max(0);
+    match s {
+        0..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        86_400..2_592_000 => format!("{}d", s / 86_400),
+        2_592_000..31_536_000 => format!("{}mo", s / 2_592_000),
+        _ => format!("{}y", s / 31_536_000),
+    }
+}
+
+/// Rows of a diff or `git show` for the compare dialog.
+pub fn diff_rows(text: &str) -> Vec<(char, String)> {
+    text.lines()
+        .map(|l| {
+            let tag = if l.starts_with("+++") || l.starts_with("---") {
+                ' '
+            } else if let Some(r) = l.strip_prefix('+') {
+                return ('+', r.to_string());
+            } else if let Some(r) = l.strip_prefix('-') {
+                return ('-', r.to_string());
+            } else {
+                ' '
+            };
+            (tag, l.to_string())
+        })
+        .collect()
+}
+
+impl CopaneApp {
+    // ---- per frame ----
+
+    pub(super) fn git_tick(&mut self) {
+        let g = &mut self.git;
+        if g.repo.is_none() {
+            return;
+        }
+        // Results.
+        let msgs: Vec<Msg> = g.rx.try_iter().collect();
+        for m in msgs {
+            self.git_msg(m);
+        }
+        let g = &mut self.git;
+        // Status: when asked, and every few seconds while the window has focus.
+        let due = g.refresh_at.is_some_and(|t| Instant::now() >= t) || g.last_status.elapsed() > Duration::from_secs(4);
+        if due && !g.status_inflight {
+            g.status_inflight = true;
+            g.refresh_at = None;
+            g.bg(|r| Msg::Status(r.status()));
+        }
+        if let Some(t) = g.refresh_at {
+            g.ctx.request_repaint_after(t.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
+        } else {
+            g.ctx.request_repaint_after(Duration::from_secs(4));
+        }
+        // The active file's index text, for the gutter.
+        if let Some(b) = self.buffers.active() {
+            let path = b.path.clone();
+            let g = &mut self.git;
+            if !g.bases.contains_key(&path) && g.base_wanted.as_ref() != Some(&path) {
+                g.base_wanted = Some(path.clone());
+                g.bg(move |r| Msg::Base(path.clone(), r.index_text(&path)));
+            }
+        }
+        // Blame of the active file's text, a moment after typing stops.
+        let want_blame = self.config.git.blame || self.config.git.inline_blame || self.git.file_blame;
+        if want_blame && let Some(b) = self.buffers.active() {
+            let (path, version) = (b.path.clone(), b.text.version);
+            let g = &mut self.git;
+            let have = g.blames.get(&path).is_some_and(|(v, _)| *v == version);
+            if !have && !g.blame_inflight {
+                match &g.blame_wanted {
+                    Some((p, v, at)) if *p == path && *v == version => {
+                        if at.elapsed() > Duration::from_millis(400) && b.text.len_chars() < 2_000_000 {
+                            g.blame_inflight = true;
+                            g.blame_wanted = None;
+                            let text = b.text.text();
+                            g.bg(move |r| {
+                                let lines = r.blame(&path, Some(&text));
+                                Msg::Blame(path, version, Arc::new(lines))
+                            });
+                        } else {
+                            g.ctx.request_repaint_after(Duration::from_millis(450));
+                        }
+                    }
+                    _ => {
+                        g.blame_wanted = Some((path, version, Instant::now()));
+                        g.ctx.request_repaint_after(Duration::from_millis(450));
+                    }
+                }
+            }
+        }
+    }
+
+    fn git_msg(&mut self, m: Msg) {
+        let g = &mut self.git;
+        match m {
+            Msg::Status(s) => {
+                g.status_inflight = false;
+                g.last_status = Instant::now();
+                let Some((branch, entries)) = s else { return };
+                if entries == g.entries && branch == g.branch {
+                    return;
+                }
+                g.branch = branch;
+                g.marks.clear();
+                g.dir_marks.clear();
+                let top = g.repo.as_ref().map(|r| r.top.clone()).unwrap_or_default();
+                for e in &entries {
+                    let Some(mk) = mark_for(e.x, e.y) else { continue };
+                    g.marks.insert(e.path.clone(), mk);
+                    let mut d = e.path.parent();
+                    while let Some(dir) = d {
+                        if !dir.starts_with(&top) {
+                            break;
+                        }
+                        let slot = g.dir_marks.entry(dir.to_path_buf()).or_insert(mk);
+                        if mark_rank(mk) > mark_rank(*slot) {
+                            *slot = mk;
+                        }
+                        if dir == top {
+                            break;
+                        }
+                        d = dir.parent();
+                    }
+                }
+                g.entries = entries;
+                // The index may have changed: fetch bases again, and the panel's stats and diff.
+                g.bases.clear();
+                g.base_wanted = None;
+                g.base_gen += 1;
+                let tx = g.tx.clone();
+                if let Some(repo) = g.repo.clone() {
+                    let ctx = g.ctx.clone();
+                    std::thread::spawn(move || {
+                        let mut all = HashMap::new();
+                        for staged in [true, false] {
+                            for (p, n) in repo.numstat(staged) {
+                                all.insert((p, staged), n);
+                            }
+                        }
+                        let _ = tx.send(Msg::Numstat(all));
+                        ctx.request_repaint();
+                    });
+                }
+                if let Some((p, staged)) = g.panel.selected.clone() {
+                    let untracked = g.entries.iter().any(|e| e.path == p && e.untracked);
+                    g.bg(move |r| Msg::Diff { text: r.diff(&p, staged, untracked), path: p, staged });
+                }
+            }
+            Msg::Base(p, text) => {
+                if g.base_wanted.as_ref() == Some(&p) {
+                    g.base_wanted = None;
+                }
+                g.bases.insert(p, text.map(|t| Arc::new(t.replace("\r\n", "\n"))));
+                g.base_gen += 1;
+            }
+            Msg::Blame(p, v, lines) => {
+                g.blame_inflight = false;
+                g.blames.insert(p, (v, lines));
+            }
+            Msg::Diff { path, staged, text } => {
+                if g.panel.selected.as_ref() == Some(&(path.clone(), staged)) {
+                    g.panel.diff = Some((path, staged, text));
+                }
+            }
+            Msg::Numstat(n) => g.numstat = n,
+            Msg::Done { result } => {
+                g.panel.busy = None;
+                g.refresh_at = Some(Instant::now());
+                match result {
+                    Ok(msg) if !msg.is_empty() => self.notify(msg, NoticeKind::Info),
+                    Ok(_) => {}
+                    Err(e) => self.notify(e, NoticeKind::Error),
+                }
+            }
+            Msg::Published(b) => {
+                g.panel.busy = None;
+                g.refresh_at = Some(Instant::now());
+                self.notify(format!("Published {b}"), NoticeKind::Info);
+            }
+            Msg::NeedsUpstream(branch) => {
+                g.panel.busy = None;
+                self.modal = Some(Modal::Confirm {
+                    title: "Publish branch?".into(),
+                    body: format!("{branch} has no upstream yet. Push it and set its upstream?"),
+                    options: vec![("Publish".into(), ConfirmAction::Publish(branch)), ("Cancel".into(), ConfirmAction::Cancel)],
+                });
+            }
+            Msg::CommitMessage(r) => {
+                g.panel.busy = None;
+                match r {
+                    Ok(msg) => {
+                        g.panel.message = msg;
+                        self.notify("AI message ready: edit it, then Ctrl+Enter to commit", NoticeKind::Info);
+                    }
+                    Err(e) => self.notify(e, NoticeKind::Error),
+                }
+            }
+            Msg::Committed(r) => {
+                g.panel.busy = None;
+                g.refresh_at = Some(Instant::now());
+                match r {
+                    Ok(sha) => {
+                        g.panel.message.clear();
+                        g.panel.amend = false;
+                        self.notify(format!("Committed {sha}"), NoticeKind::Info);
+                    }
+                    Err(e) => self.notify(e, NoticeKind::Error),
+                }
+            }
+            Msg::Log { title, path, entries } => {
+                if entries.is_empty() {
+                    self.notify("No history", NoticeKind::Info);
+                } else {
+                    self.modal = Some(Modal::History { title, path, entries, selected: 0 });
+                }
+            }
+            Msg::Show { title, text } => self.modal = Some(Modal::Compare { title, rows: diff_rows(&text) }),
+            Msg::Branches { list, delete } => self.modal = Some(Modal::Branches { query: String::new(), selected: 0, list, delete }),
+            Msg::DeleteFailed { name, error, unmerged } => {
+                if unmerged {
+                    self.modal = Some(Modal::Confirm {
+                        title: "Delete unmerged branch?".into(),
+                        body: format!("{name} has commits that are not merged anywhere. Delete it anyway?"),
+                        options: vec![("Delete".into(), ConfirmAction::ForceDeleteBranch(name)), ("Cancel".into(), ConfirmAction::Cancel)],
+                    });
+                } else {
+                    self.notify(error, NoticeKind::Error);
+                }
+            }
+        }
+    }
+
+    // ---- editor decorations ----
+
+    fn git_hunks(&mut self) -> Vec<Hunk> {
+        let Some(b) = self.buffers.active() else { return vec![] };
+        match self.git.base(&b.path) {
+            Some(base) => hunks(&base, &b.text.text()),
+            None => vec![],
+        }
+    }
+
+    pub(super) fn git_decorations(&mut self, d: &mut Decorations) {
+        if self.git.repo.is_none() {
+            return;
+        }
+        let Some(b) = self.buffers.active() else { return };
+        let (id, version, path) = (b.id, b.text.version, b.path.clone());
+        // Gutter markers.
+        if let Some(base) = self.git.base(&path) {
+            let gen_ = self.git.base_gen;
+            let cached = self.git.changes.get(&id).filter(|(v, g, _)| *v == version && *g == gen_).map(|(_, _, ch)| ch.clone());
+            let ch = match cached {
+                Some(ch) => ch,
+                None => {
+                    let ch = if b.text.len_lines() > 50_000 { Arc::new(HashMap::new()) } else { Arc::new(line_changes(&base, &b.text.text())) };
+                    self.git.changes.insert(id, (version, gen_, ch.clone()));
+                    ch
+                }
+            };
+            if !ch.is_empty() {
+                d.git = Some(ch);
+            }
+        }
+        // Blame: inline after the caret line, and the column.
+        let blame = self.git.blames.get(&path).map(|(_, bl)| bl.clone());
+        if let Some(bl) = blame {
+            let now = now_secs();
+            let b = self.buffers.active().unwrap();
+            let line = b.text.pos_to_line_col(b.text.primary().head).0;
+            if self.config.git.inline_blame
+                && self.focus == Focus::Editor
+                && b.text.primary().is_empty()
+                && let Some(Some(info)) = bl.get(line)
+                && info.sha != NOT_COMMITTED
+            {
+                d.inline_blame = Some((line, format!("{}, {} · {}", info.author, ago(info.time, now), info.summary)));
+            }
+            if self.git.file_blame {
+                let mut last_sha = "";
+                let labels: Vec<String> = bl
+                    .iter()
+                    .map(|l| match l {
+                        Some(info) if info.sha == NOT_COMMITTED => "Not committed".into(),
+                        Some(info) if info.sha == last_sha => String::new(),
+                        Some(info) => {
+                            last_sha = &info.sha;
+                            let who: String = info.author.chars().take(14).collect();
+                            format!("{who:<14} {}", short_ago(info.time, now))
+                        }
+                        None => String::new(),
+                    })
+                    .collect();
+                d.blame_column = Some(Arc::new(labels));
+            }
+        }
+        // The change peek.
+        if self.git.peek == Some(id) && d.peek.is_none() {
+            let hs = self.git_hunks();
+            let b = self.buffers.active().unwrap();
+            let row = b.text.pos_to_line_col(b.text.primary().head).0;
+            match hunk_at(&hs, row) {
+                Some(i) => {
+                    let h = &hs[i];
+                    d.peek = Some(Peek {
+                        after: h.last_row(),
+                        removed: h.removed.clone(),
+                        title: format!("Change {}/{} · was {} line{} · s stage · r revert · ↑↓ step · Esc", i + 1, hs.len(), h.removed.len(), if h.removed.len() == 1 { "" } else { "s" }),
+                    });
+                }
+                None => self.git.peek = None,
+            }
+        }
+    }
+
+    /// The status bar's blame text for the caret line.
+    pub(super) fn blame_status(&self) -> Option<String> {
+        if !self.config.git.blame {
+            return None;
+        }
+        let b = self.buffers.active()?;
+        let (_, bl) = self.git.blames.get(&b.path)?;
+        let line = b.text.pos_to_line_col(b.text.primary().head).0;
+        let info = bl.get(line)?.as_ref()?;
+        Some(describe_blame(info, now_secs()))
+    }
+
+    /// While the change peek shows: s / r / ↑ / ↓ / Esc.
+    pub(super) fn git_peek_keys(&mut self, events: Vec<egui::Event>, ctx: &egui::Context) -> Vec<egui::Event> {
+        if self.git.peek.is_none() || self.buffers.active_id() != self.git.peek {
+            return events;
+        }
+        let mut rest = vec![];
+        let mut drop_text = false;
+        for ev in events {
+            match &ev {
+                egui::Event::Key { key, pressed: true, modifiers, .. } if *modifiers == Modifiers::NONE => {
+                    drop_text = true;
+                    match key {
+                        Key::S => self.run("git.stageHunk", ctx),
+                        Key::R => self.run("git.revertHunk", ctx),
+                        Key::ArrowDown => self.goto_change(1, true),
+                        Key::ArrowUp => self.goto_change(-1, true),
+                        Key::Escape => self.git.peek = None,
+                        _ => {
+                            self.git.peek = None;
+                            drop_text = false;
+                            rest.push(ev);
+                        }
+                    }
+                }
+                egui::Event::Text(_) if drop_text => drop_text = false,
+                _ => rest.push(ev),
+            }
+        }
+        rest
+    }
+
+    // ---- commands at the cursor ----
+
+    fn git_hunk_at_caret(&mut self) -> Option<(Hunk, PathBuf)> {
+        let hs = self.git_hunks();
+        let b = self.buffers.active()?;
+        let row = b.text.pos_to_line_col(b.text.primary().head).0;
+        hunk_at(&hs, row).map(|i| (hs[i].clone(), b.path.clone()))
+    }
+
+    pub(super) fn stage_hunk(&mut self) {
+        let Some((h, path)) = self.git_hunk_at_caret() else {
+            self.notify("No change on this line", NoticeKind::Info);
+            return;
+        };
+        let Some(base) = self.git.base(&path) else { return };
+        let next = apply_hunk(&base, &h);
+        self.git.bases.insert(path.clone(), Some(Arc::new(next.clone())));
+        self.git.base_gen += 1;
+        self.git.bg(move |r| Msg::Done { result: r.set_index_text(&path, &next).map(|_| "Staged the change".into()) });
+        self.after_peek_action();
+    }
+
+    pub(super) fn revert_hunk(&mut self) {
+        let Some((h, _)) = self.git_hunk_at_caret() else {
+            self.notify("No change on this line", NoticeKind::Info);
+            return;
+        };
+        if let Some(b) = self.buffers.active_mut() {
+            b.text.set_text(&revert_hunk(&b.text.text(), &h)); // one undo step
+            let pos = b.text.line_col_to_pos(h.new_start.min(b.text.len_lines().saturating_sub(1)), 0);
+            b.text.set_caret(pos);
+        }
+        self.after_peek_action();
+    }
+
+    fn after_peek_action(&mut self) {
+        if self.git.peek.is_some() {
+            self.git.peek = None;
+            let row = self.buffers.active().map_or(0, |b| b.text.pos_to_line_col(b.text.primary().head).0);
+            if let Some(h) = self.git_hunks().iter().find(|h| h.new_start >= row).cloned() {
+                self.caret_to_line(h.new_start);
+                self.git.peek = self.buffers.active_id();
+            }
+        }
+    }
+
+    pub(super) fn peek_hunk(&mut self) {
+        if self.git_hunk_at_caret().is_some() {
+            self.git.peek = self.buffers.active_id();
+        } else {
+            self.goto_change(1, true);
+        }
+    }
+
+    fn caret_to_line(&mut self, line: usize) {
+        if let Some(b) = self.buffers.active_mut() {
+            let pos = b.text.line_col_to_pos(line.min(b.text.len_lines().saturating_sub(1)), 0);
+            b.text.set_caret(pos);
+            self.rv.reveal = true;
+        }
+    }
+
+    /// Next / previous change against the index, or merge conflict (wrapping).
+    pub(super) fn goto_change(&mut self, dir: isize, peek: bool) {
+        let mut starts: Vec<usize> = self.git_hunks().iter().map(|h| h.new_start).collect();
+        starts.extend(self.conflicts_of_active().iter().map(|c| c.start));
+        starts.sort_unstable();
+        starts.dedup();
+        let Some(b) = self.buffers.active() else { return };
+        let row = b.text.pos_to_line_col(b.text.primary().head).0;
+        let target = if dir > 0 { starts.iter().find(|&&s| s > row).or(starts.first()) } else { starts.iter().rev().find(|&&s| s < row).or(starts.last()) };
+        match target.copied() {
+            Some(line) => {
+                self.caret_to_line(line);
+                if peek && self.git_hunk_at_caret().is_some() {
+                    self.git.peek = self.buffers.active_id();
+                }
+            }
+            None => self.notify("No changes or merge conflicts in this file", NoticeKind::Info),
+        }
+    }
+
+    pub(super) fn blame_line(&mut self) {
+        let Some(b) = self.buffers.active() else { return };
+        let line = b.text.pos_to_line_col(b.text.primary().head).0;
+        let info = self.git.blames.get(&b.path).and_then(|(_, bl)| bl.get(line).cloned().flatten());
+        match info {
+            Some(i) if i.sha != NOT_COMMITTED => {
+                let (sha, title) = (i.sha.clone(), format!("{} · {}", &i.sha[..8], i.summary));
+                self.git.bg(move |r| Msg::Show { title, text: r.show(&sha, None) });
+            }
+            Some(_) => self.notify("This line is not committed yet", NoticeKind::Info),
+            None => self.notify("No blame for this line yet", NoticeKind::Info),
+        }
+    }
+
+    pub(super) fn git_command(&mut self, id: &str) -> bool {
+        if self.git.repo.is_none() && id.starts_with("git.") && id != "git.nextChange" && id != "git.prevChange" {
+            self.notify("Not a git repository", NoticeKind::Warn);
+            return true;
+        }
+        match id {
+            "git.peekHunk" => self.peek_hunk(),
+            "git.stageHunk" => self.stage_hunk(),
+            "git.revertHunk" => self.revert_hunk(),
+            "git.nextChange" => self.goto_change(1, false),
+            "git.prevChange" => self.goto_change(-1, false),
+            "git.blameLine" => self.blame_line(),
+            "git.toggleFileBlame" => {
+                self.git.file_blame = !self.git.file_blame;
+            }
+            "git.changes" => {
+                self.tree_visible = true;
+                self.git.sidebar = Sidebar::Changes;
+                self.focus = Focus::Scm;
+                self.git.panel.focus_message = true;
+                self.git.refresh();
+            }
+            "git.history" => self.git.bg(|r| Msg::Log { title: "Commit history".into(), path: None, entries: r.log(None, 300) }),
+            "git.fileHistory" => {
+                let Some(b) = self.buffers.active() else { return true };
+                let (p, title) = (b.path.clone(), format!("History of {}", b.rel_path));
+                self.git.bg(move |r| Msg::Log { title, entries: r.log(Some(&p), 300), path: Some(p) });
+            }
+            "git.branches" => self.git.bg(|r| Msg::Branches { list: r.branches(), delete: false }),
+            "git.deleteBranch" => self.git.bg(|r| Msg::Branches { list: r.branches().into_iter().filter(|b| !b.current).collect(), delete: true }),
+            "git.pickRepo" => self.notify("Duet follows the repository of the open folder (several repositories: not yet)", NoticeKind::Info),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn publish(&mut self, branch: String) {
+        self.git.panel.busy = Some(format!("Publishing {branch}…"));
+        self.git.bg(move |r| match r.push_set_upstream(&branch) {
+            Ok(()) => Msg::Published(branch),
+            Err(e) => Msg::Done { result: Err(e) },
+        });
+    }
+
+    pub(super) fn force_delete_branch(&mut self, name: String) {
+        self.git.bg(move |r| Msg::Done { result: r.delete_branch(&name, true).map(|_| format!("Deleted {name}")).map_err(|e| e.0) });
+    }
+
+    // ---- dialogs ----
+
+    /// Commit history: Enter or double-click shows the commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn history_ui(&mut self, ui: &mut egui::Ui, title: &str, path: &Option<PathBuf>, entries: &[LogEntry], selected: &mut usize, up: bool, down: bool, enter: bool) {
+        ui.label(RichText::new(title).strong());
+        ui.add_space(4.0);
+        if up {
+            *selected = selected.saturating_sub(1);
+        }
+        if down {
+            *selected = (*selected + 1).min(entries.len().saturating_sub(1));
+        }
+        let mut open = enter.then_some(*selected);
+        egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (i, e) in entries.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                if i == *selected {
+                    ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
+                    if up || down {
+                        resp.scroll_to_me(None);
+                    }
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 3.0, c(col::CURRENT_LINE_BG));
+                }
+                let p = ui.painter();
+                p.text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &e.sha, egui::FontId::monospace(12.0), c(col::ACCENT));
+                let subject: String = e.subject.chars().take(70).collect();
+                p.text(rect.left_center() + vec2(80.0, 0.0), egui::Align2::LEFT_CENTER, subject, egui::FontId::proportional(13.0), c(col::TEXT));
+                p.text(rect.right_center() - vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{} · {}", e.author, e.when), egui::FontId::proportional(11.5), c(col::DIM));
+                if resp.clicked() {
+                    *selected = i;
+                }
+                if resp.double_clicked() {
+                    open = Some(i);
+                }
+            }
+        });
+        if let Some(i) = open
+            && let Some(e) = entries.get(i)
+        {
+            let (sha, title, path) = (e.sha.clone(), format!("{} · {}", e.sha, e.subject), path.clone());
+            self.git.bg(move |r| Msg::Show { title, text: r.show(&sha, path.as_deref()) });
+        }
+    }
+
+    /// Switch to, create, or delete a branch. Returns whether the dialog should close.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn branches_ui(&mut self, ui: &mut egui::Ui, query: &mut String, selected: &mut usize, list: &[Branch], delete: bool, up: bool, down: bool, enter: bool) -> bool {
+        let hint = if delete { "Delete a branch" } else { "Switch to a branch, or type a new name" };
+        let r = ui.add(egui::TextEdit::singleline(query).hint_text(hint).desired_width(f32::INFINITY));
+        r.request_focus();
+        let q = query.trim().to_lowercase();
+        let mut rows: Vec<(String, bool, bool)> = list.iter().filter(|b| b.name.to_lowercase().contains(&q)).map(|b| (b.name.clone(), b.current, false)).collect();
+        if !delete && !q.is_empty() && !list.iter().any(|b| b.name == query.trim()) {
+            rows.push((query.trim().to_string(), false, true));
+        }
+        if up {
+            *selected = selected.saturating_sub(1);
+        }
+        if down {
+            *selected = (*selected + 1).min(rows.len().saturating_sub(1));
+        }
+        *selected = (*selected).min(rows.len().saturating_sub(1));
+        let mut pick = enter.then_some(*selected);
+        for (i, (name, current, create)) in rows.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+            if i == *selected {
+                ui.painter().rect_filled(rect, 3.0, c(col::SELECTION_BG));
+            }
+            let label = if *create { format!("+ Create branch \"{name}\"") } else { format!("{}{name}", if *current { "● " } else { "  " }) };
+            ui.painter().text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), if *create { c(col::ACCENT) } else { c(col::TEXT) });
+            if resp.clicked() {
+                pick = Some(i);
+            }
+        }
+        if rows.is_empty() {
+            ui.label(RichText::new("No branches").color(c(col::DIM)));
+        }
+        let Some(i) = pick else { return false };
+        let Some((name, current, create)) = rows.get(i).cloned() else { return false };
+        if current && !delete {
+            return true;
+        }
+        if delete {
+            self.git.bg(move |r| match r.delete_branch(&name, false) {
+                Ok(()) => Msg::Done { result: Ok(format!("Deleted {name}")) },
+                Err((error, unmerged)) => Msg::DeleteFailed { name, error, unmerged },
+            });
+        } else if create {
+            self.git.bg(move |r| Msg::Done { result: r.create_branch(&name).map(|_| format!("Created and switched to {name}")) });
+        } else {
+            self.git.bg(move |r| Msg::Done { result: r.switch_to(&name).map(|_| format!("Switched to {name}")) });
+        }
+        true
+    }
+
+    // ---- the source control panel ----
+
+    fn panel_select(&mut self, path: PathBuf, staged: bool, untracked: bool) {
+        self.git.panel.selected = Some((path.clone(), staged));
+        self.git.panel.diff = None;
+        self.git.bg(move |r| Msg::Diff { text: r.diff(&path, staged, untracked), path, staged });
+    }
+
+    fn run_op(&mut self, busy: &str, f: impl FnOnce(&GitRepo) -> Result<String, String> + Send + 'static) {
+        self.git.panel.busy = Some(busy.to_string());
+        self.git.bg(move |r| Msg::Done { result: f(r) });
+    }
+
+    fn commit(&mut self) {
+        let msg = self.git.panel.message.trim().to_string();
+        let amend = self.git.panel.amend;
+        if msg.is_empty() && !amend {
+            self.notify("Type a commit message first", NoticeKind::Warn);
+            return;
+        }
+        if !amend && !self.git.entries.iter().any(|e| e.staged) {
+            self.notify("Nothing staged: stage files or changes first", NoticeKind::Warn);
+            return;
+        }
+        self.git.panel.busy = Some("Committing…".into());
+        self.git.bg(move |r| {
+            let m = if msg.is_empty() { r.last_message() } else { msg };
+            Msg::Committed(r.commit(&m, amend))
+        });
+    }
+
+    fn ai_commit_message(&mut self) {
+        let cmd = self.config.ai.command.clone();
+        if !self.config.git.ai_commit_message {
+            self.notify("AI commit messages are off (git.aiCommitMessage)", NoticeKind::Warn);
+            return;
+        }
+        if Path::new(&cmd).file_name().is_none_or(|n| n != "claude") {
+            self.notify(format!("AI messages need claude as ai.command (now {cmd})"), NoticeKind::Warn);
+            return;
+        }
+        self.git.panel.busy = Some("Asking the AI for a commit message…".into());
+        self.git.bg(move |r| {
+            let diff = r.staged_diff(60_000);
+            if diff.trim().is_empty() {
+                return Msg::CommitMessage(Err("Stage something first".into()));
+            }
+            let prompt = "Write a git commit message for the staged diff on stdin. First line: imperative summary under 72 characters. Then a blank line and a few short lines only if the change needs explaining. Output only the message, no quotes or code fences.";
+            let out = std::process::Command::new(&cmd)
+                .args(["-p", prompt])
+                .current_dir(&r.top)
+                .env_remove("CLAUDECODE")
+                .env_remove("CLAUDE_CODE_ENTRYPOINT")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .and_then(|mut ch| {
+                    use std::io::Write;
+                    if let Some(mut si) = ch.stdin.take() {
+                        let _ = si.write_all(diff.as_bytes());
+                    }
+                    ch.wait_with_output()
+                });
+            match out {
+                Ok(o) if o.status.success() => {
+                    let msg = String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("```").trim_end_matches("```").trim().to_string();
+                    Msg::CommitMessage(if msg.is_empty() { Err("The AI did not return a message".into()) } else { Ok(msg) })
+                }
+                Ok(_) => Msg::CommitMessage(Err("The AI did not return a message".into())),
+                Err(e) => Msg::CommitMessage(Err(e.to_string())),
+            }
+        });
+    }
+
+    /// The sidebar's tab row: Files | Changes.
+    pub(super) fn sidebar_tabs(&mut self, ui: &mut egui::Ui) {
+        if self.git.repo.is_none() {
+            return;
+        }
+        let n = self.git.changed_count();
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            for (tab, label) in [(Sidebar::Files, "Files".to_string()), (Sidebar::Changes, if n > 0 { format!("Changes ({n})") } else { "Changes".into() })] {
+                let on = self.git.sidebar == tab;
+                let r = ui.add(egui::Label::new(RichText::new(label).size(12.5).color(if on { c(col::TEXT) } else { c(col::DIM) }).underline_if(on)).sense(Sense::click()));
+                if r.clicked() {
+                    self.git.sidebar = tab;
+                    if tab == Sidebar::Changes {
+                        self.git.refresh();
+                    }
+                }
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    pub(super) fn scm_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(repo_top) = self.git.repo.as_ref().map(|r| r.top.clone()) else { return };
+        let mut action: Action = None;
+        Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+            // Branch, pull, push.
+            ui.horizontal(|ui| {
+                let b = self.git.branch.clone().unwrap_or_default();
+                let mut label = format!("\u{e725} {}", b.name);
+                if b.ahead > 0 {
+                    label.push_str(&format!(" ↑{}", b.ahead));
+                }
+                if b.behind > 0 {
+                    label.push_str(&format!(" ↓{}", b.behind));
+                }
+                if ui.add(egui::Label::new(RichText::new(label).color(c(col::ACCENT))).sense(Sense::click())).on_hover_text("Switch branch").clicked() {
+                    action = Some(Box::new(|a: &mut Self| a.run("git.branches", &a.git.ctx.clone())));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Push").clicked() {
+                        let branch = b.name.clone();
+                        action = Some(Box::new(move |a: &mut Self| {
+                            a.git.panel.busy = Some("Pushing…".into());
+                            a.git.bg(move |r| match r.push() {
+                                Ok(()) => Msg::Done { result: Ok("Pushed".into()) },
+                                Err((_, true)) => Msg::NeedsUpstream(branch),
+                                Err((e, false)) => Msg::Done { result: Err(e) },
+                            });
+                        }));
+                    }
+                    if ui.small_button("Pull").clicked() {
+                        action = Some(Box::new(|a: &mut Self| a.run_op("Pulling…", |r| r.pull().map(|_| "Pulled".into()))));
+                    }
+                });
+            });
+            // Commit message.
+            let msg_id = egui::Id::unique("duet-commit-message");
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut self.git.panel.message)
+                    .id(msg_id)
+                    .hint_text(if self.git.panel.amend { "Message (empty: keep the last one)" } else { "Message (Ctrl+Enter commits)" })
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            if std::mem::take(&mut self.git.panel.focus_message) {
+                r.request_focus();
+            }
+            if r.gained_focus() || r.clicked() {
+                self.focus = Focus::Scm;
+            }
+            if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                action = Some(Box::new(|a: &mut Self| a.commit()));
+            }
+            if self.focus != Focus::Scm && r.has_focus() {
+                r.surrender_focus();
+            }
+            ui.horizontal(|ui| {
+                let staged = self.git.entries.iter().filter(|e| e.staged).count();
+                if ui.button(if self.git.panel.amend { "Amend" } else { "Commit" }).on_hover_text(format!("{staged} staged")).clicked() {
+                    action = Some(Box::new(|a: &mut Self| a.commit()));
+                }
+                if ui.button(format!("{} AI message", super::review::AI_MARK)).on_hover_text("Ask the AI CLI for a message from the staged diff").clicked() {
+                    action = Some(Box::new(|a: &mut Self| a.ai_commit_message()));
+                }
+                ui.checkbox(&mut self.git.panel.amend, "Amend");
+            });
+            if let Some(b) = &self.git.panel.busy {
+                ui.label(RichText::new(b).color(c(col::DIM)).size(12.0));
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            ui.separator();
+            // Files by section.
+            let entries = self.git.entries.clone();
+            let sections: [(&str, Vec<&StatusEntry>, bool); 3] = [
+                ("Merge conflicts", entries.iter().filter(|e| e.conflict).collect(), false),
+                ("Staged", entries.iter().filter(|e| e.staged).collect(), true),
+                ("Changes", entries.iter().filter(|e| e.unstaged).collect(), false),
+            ];
+            let list_h = (ui.available_height() * 0.45).max(120.0);
+            egui::ScrollArea::vertical().id_salt("scm-files").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.label(RichText::new("No changes").color(c(col::DIM)));
+                }
+                for (title, list, staged) in sections {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{title} ({})", list.len())).strong().size(12.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if title == "Staged" && ui.small_button("Unstage all").clicked() {
+                                action = Some(Box::new(|a: &mut Self| a.run_op("Unstaging…", |r| r.unstage_all().map(|_| String::new()))));
+                            }
+                            if title == "Changes" && ui.small_button("Stage all").clicked() {
+                                action = Some(Box::new(|a: &mut Self| a.run_op("Staging…", |r| r.stage_all().map(|_| String::new()))));
+                            }
+                        });
+                    });
+                    for e in list {
+                        let side_staged = staged;
+                        let sel = self.git.panel.selected.as_ref() == Some(&(e.path.clone(), side_staged));
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                        if sel {
+                            ui.painter().rect_filled(rect, 2.0, c(col::SELECTION_BG));
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 2.0, c(col::CURRENT_LINE_BG));
+                        }
+                        let letter = if e.untracked {
+                            'U'
+                        } else if e.conflict {
+                            '!'
+                        } else if side_staged {
+                            e.x
+                        } else {
+                            e.y
+                        };
+                        let p = ui.painter();
+                        p.text(rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, letter, egui::FontId::monospace(12.0), mark_color(mark_for(e.x, e.y).unwrap_or(letter)));
+                        let name = Path::new(&e.rel).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let dir = Path::new(&e.rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                        let galley_w = p.text(rect.left_center() + vec2(20.0, 0.0), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), c(col::TEXT)).width();
+                        p.text(rect.left_center() + vec2(26.0 + galley_w, 0.0), egui::Align2::LEFT_CENTER, &dir, egui::FontId::proportional(11.5), c(col::DIM));
+                        if let Some((a, d)) = self.git.numstat.get(&(e.path.clone(), side_staged)) {
+                            p.text(rect.right_center() - vec2(64.0, 0.0), egui::Align2::RIGHT_CENTER, format!("+{a} −{d}"), egui::FontId::monospace(11.0), c(col::DIM));
+                        }
+                        // Row buttons.
+                        let btn = |ui: &mut egui::Ui, x: f32, label: &str, tip: &str| -> bool {
+                            let r = egui::Rect::from_center_size(egui::pos2(rect.right() - x, rect.center().y), vec2(18.0, 18.0));
+                            ui.put(r, egui::Button::new(RichText::new(label).size(12.0)).frame(false)).on_hover_text(tip).clicked()
+                        };
+                        let path = e.path.clone();
+                        let untracked = e.untracked;
+                        if side_staged {
+                            if btn(ui, 12.0, "−", "Unstage") {
+                                action = Some(Box::new(move |a: &mut Self| a.run_op("Unstaging…", move |r| r.unstage(&[path]).map(|_| String::new()))));
+                            }
+                        } else {
+                            let p2 = path.clone();
+                            if btn(ui, 12.0, "+", "Stage") {
+                                action = Some(Box::new(move |a: &mut Self| a.run_op("Staging…", move |r| r.stage(&[p2]).map(|_| String::new()))));
+                            }
+                            let p3 = path.clone();
+                            if !e.conflict && btn(ui, 32.0, "↺", "Discard changes") {
+                                action = Some(Box::new(move |a: &mut Self| {
+                                    if a.git.panel.confirm_discard.as_ref() == Some(&p3) {
+                                        a.git.panel.confirm_discard = None;
+                                        let rel = p3.strip_prefix(&a.root).unwrap_or(&p3).to_string_lossy().into_owned();
+                                        a.run_op("Discarding…", move |r| r.revert(&p3, untracked).map(|_| format!("Reverted {rel}")));
+                                    } else {
+                                        a.git.panel.confirm_discard = Some(p3.clone());
+                                        a.notify(if untracked { "Click ↺ again to delete this new file" } else { "Click ↺ again to discard all changes to this file" }, NoticeKind::Warn);
+                                    }
+                                }));
+                            }
+                        }
+                        if resp.clicked() {
+                            let p = e.path.clone();
+                            action = Some(Box::new(move |a: &mut Self| a.panel_select(p, side_staged, untracked)));
+                        }
+                        if resp.double_clicked() {
+                            let p = e.path.clone();
+                            action = Some(Box::new(move |a: &mut Self| a.open_file(&p)));
+                        }
+                    }
+                }
+            });
+            // The selected file's diff, by hunk.
+            if let Some((path, staged, text)) = self.git.panel.diff.clone() {
+                ui.separator();
+                let rel = path.strip_prefix(&repo_top).unwrap_or(&path).to_string_lossy().into_owned();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{rel} ({})", if staged { "staged" } else { "unstaged" })).size(12.5).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Open").clicked() {
+                            let p = path.clone();
+                            action = Some(Box::new(move |a: &mut Self| a.open_file(&p)));
+                        }
+                    });
+                });
+                let whole_file = text.starts_with("@@ -0,0") || !text.contains("@@");
+                egui::ScrollArea::both().id_salt("scm-diff").auto_shrink([false, false]).show(ui, |ui| {
+                    for (hi, h) in diff_hunks(&text).into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let header = h.lines().next().unwrap_or("").to_string();
+                            ui.label(RichText::new(header).monospace().size(11.5).color(c(col::ACCENT)));
+                            if whole_file {
+                                return;
+                            }
+                            let (p1, h1) = (path.clone(), h.clone());
+                            if staged {
+                                if ui.small_button("Unstage").clicked() {
+                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Unstaging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Unstage).map(|_| String::new()))));
+                                }
+                            } else {
+                                if ui.small_button("Stage").clicked() {
+                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Staging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Stage).map(|_| String::new()))));
+                                }
+                                let (p2, h2) = (path.clone(), h.clone());
+                                if ui.small_button("Discard").clicked() {
+                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Discarding…", move |r| r.apply_hunk(&p2, &h2, HunkMode::Discard).map(|_| String::new()))));
+                                }
+                            }
+                            let _ = hi;
+                        });
+                        for l in h.lines().skip(1) {
+                            let (bg, fg) = match l.chars().next() {
+                                Some('+') => (c(col::DIFF_ADDED_BG), c(col::TEXT)),
+                                Some('-') => (c(col::DIFF_REMOVED_BG), c(col::TEXT)),
+                                _ => (Color32::TRANSPARENT, c(col::DIM)),
+                            };
+                            Frame::new().fill(bg).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(l).monospace().size(12.0).color(fg));
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if text.is_empty() {
+                        ui.label(RichText::new("Loading…").color(c(col::DIM)));
+                    }
+                });
+            }
+        });
+        if let Some(f) = action {
+            f(self);
+        }
+    }
+}
+
+trait Underline {
+    fn underline_if(self, on: bool) -> Self;
+}
+impl Underline for RichText {
+    fn underline_if(self, on: bool) -> Self {
+        if on { self.underline() } else { self }
+    }
+}
