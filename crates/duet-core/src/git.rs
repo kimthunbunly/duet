@@ -681,6 +681,45 @@ pub fn format_changes_for_agent(diff: &str, stat: &str, staged: bool, untracked:
     parts.join("\n\n")
 }
 
+/// More than this many repositories in one project are left out (a folder of clones, say).
+pub const MAX_REPOS: usize = 20;
+
+/// The repositories in the project's folders (copane's `GitRepos` scan): folders down to `depth`
+/// levels below `root` that hold a `.git` folder, or a `.git` file (a submodule or a linked
+/// worktree) when `submodules` is on. Ignored folders, `node_modules` and `.git` are skipped.
+/// `root` itself is not listed. Sorted, at most `MAX_REPOS`.
+pub fn scan_repos(root: &Path, depth: u8, submodules: bool) -> Vec<PathBuf> {
+    if depth == 0 {
+        return vec![];
+    }
+    let mut out = vec![];
+    let walker = ignore::WalkBuilder::new(root)
+        .max_depth(Some(depth as usize))
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .require_git(false)
+        .filter_entry(|e| !crate::files::is_hard_excluded(&e.file_name().to_string_lossy()))
+        .build();
+    for e in walker.flatten() {
+        if e.depth() == 0 || !e.file_type().is_some_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dot = e.path().join(".git");
+        let is_repo = dot.is_dir() || (submodules && dot.is_file());
+        if is_repo {
+            out.push(e.path().canonicalize().unwrap_or_else(|_| e.path().to_path_buf()));
+            if out.len() >= MAX_REPOS {
+                break;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -710,6 +749,18 @@ pub(crate) mod tests {
         git(d.path(), &["add", "-A"]);
         git(d.path(), &["commit", "-qm", "init"]);
         d
+    }
+
+    #[test]
+    fn finds_nested_repositories() {
+        let d = fixture(&[("a/x.txt", "x"), ("b/c/y.txt", "y"), ("sub/.git", "gitdir: ../.git/modules/sub"), ("node_modules/m/.git/HEAD", "")]);
+        std::fs::create_dir_all(d.path().join("a/.git")).unwrap();
+        std::fs::create_dir_all(d.path().join("b/c/.git")).unwrap();
+        let names = |v: Vec<PathBuf>| v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(scan_repos(d.path(), 1, true)), vec!["a", "sub"]);
+        assert_eq!(names(scan_repos(d.path(), 1, false)), vec!["a"]);
+        assert_eq!(names(scan_repos(d.path(), 2, false)), vec!["a", "c"]);
+        assert!(scan_repos(d.path(), 0, true).is_empty());
     }
 
     #[test]

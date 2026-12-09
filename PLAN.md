@@ -110,8 +110,8 @@ undo of a single change from the turns dialog (the peek does that per file).
   Alt+H change peek (s stage, r revert), next/previous change joins hunks and conflicts. Sidebar
   Files | Changes tab: stage / unstage / discard per file and per hunk, commit + amend, AI message
   via `claude -p`, pull / push (offers to publish a branch without upstream). Blame in the status
-  bar, inline and as a column (Alt+B); history and branch dialogs. Multi-repo scan is deferred:
-  Duet follows the open folder's repository.
+  bar, inline and as a column (Alt+B); history and branch dialogs. Several repositories: those in the
+  project's folders (git.scanDepth, submodules) get a tab each in Source control.
 
 ### Phase 7: language servers (port of `lsp/`) ✅
 - Server per language / package, diagnostics + Problems, completion, hover, signature help,
@@ -172,7 +172,7 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
 12. ✅ Worktree agents and the merge dialog (`ai.mergeAgent`).
 13. ✅ Source control: "stage all and commit?", discard all, row menu, keyboard navigation,
     branch delete confirm, save before switching, history with diff pane, `y` copies sha.
-14. Unused config keys: autocomplete, parameterHints, editor.startHidden, copyOnSelect,
+14. ✅ Unused config keys: autocomplete, parameterHints, editor.startHidden, copyOnSelect,
     smoothScrolling, git.scanDepth / detectSubmodules (multi-repo).
 15. Smaller: tab close picks the right neighbour, reopen-closed notices, "Saved" / "Copied"
     notices, status bar branch click opens source control, breadcrumbs symbol path, extra

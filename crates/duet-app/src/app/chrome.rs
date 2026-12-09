@@ -281,15 +281,21 @@ impl CopaneApp {
             ui.add_space(6.0);
             let small = |t: String, color| RichText::new(t).size(12.0).color(c(color));
             if let Some(b) = &self.git.branch {
-                let mut label = format!("{} {}", icon::BRANCH, b.name);
+                // Several repositories: which one's branch.
+                let repo = match (&self.git.repo, self.git.repos.len() > 1) {
+                    (Some(r), true) => format!("{} ", self.git.repo_name(&r.top)),
+                    _ => String::new(),
+                };
+                let mut label = format!("{} {repo}{}", icon::BRANCH, b.name);
                 if b.ahead > 0 {
                     label.push_str(&format!(" ↑{}", b.ahead));
                 }
                 if b.behind > 0 {
                     label.push_str(&format!(" ↓{}", b.behind));
                 }
-                if item(ui, small(label, col::DIM), "Switch or create a branch") {
-                    cmd = Some("git.branches");
+                // As copane: the branch opens Source Control (Ctrl+Alt+B switches branches).
+                if item(ui, small(label, col::DIM), "Source control: review changes") {
+                    cmd = Some("git.changes");
                 }
             }
             let changed = self.git.changed_count();

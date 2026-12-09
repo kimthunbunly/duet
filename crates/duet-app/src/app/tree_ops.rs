@@ -31,6 +31,8 @@ pub enum MenuAction {
     ScmStage(PathBuf, bool),
     ScmDiscard(PathBuf, bool),
     ScmHistory(PathBuf),
+    /// Source control: show this repository.
+    ScmRepo(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +358,7 @@ impl CopaneApp {
             MenuAction::ScmStage(p, staged) => self.toggle_stage(p, staged),
             MenuAction::ScmDiscard(p, untracked) => self.discard_file_ask(p, untracked),
             MenuAction::ScmHistory(p) => self.file_history(p),
+            MenuAction::ScmRepo(top) => self.show_repo(top),
         }
     }
 

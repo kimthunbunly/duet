@@ -23,8 +23,14 @@ type Changes = Arc<HashMap<usize, LineChange>>;
 /// A deferred panel action: the panel borrows the app while it draws.
 type Action = Option<Box<dyn FnOnce(&mut CopaneApp)>>;
 
+/// One repository's status: its top folder, and (branch, entries) when git answered.
+type RepoStatus = (PathBuf, Option<(Option<BranchInfo>, Vec<StatusEntry>)>);
+
 pub enum Msg {
-    Status(Option<(Option<BranchInfo>, Vec<StatusEntry>)>),
+    /// The status of every repository.
+    Status(Vec<RepoStatus>),
+    /// The repositories found in the project's folders (git.scanDepth).
+    Repos(Vec<PathBuf>),
     Base(PathBuf, Option<String>),
     Blame(PathBuf, u64, Blame),
     Diff { path: PathBuf, staged: bool, text: String },
@@ -67,7 +73,17 @@ pub struct Panel {
 }
 
 pub struct GitState {
+    /// The repository Source Control, branches and history act on (copane's `current()`).
     pub repo: Option<GitRepo>,
+    /// Every repository of the project: the one it is in, then those in its folders.
+    pub repos: Vec<GitRepo>,
+    /// Per repository (by top folder): changed files and branch, for its tab and the picker.
+    pub repo_info: HashMap<PathBuf, (usize, Option<BranchInfo>)>,
+    root: PathBuf,
+    /// The repository the project folder is in.
+    main: Option<GitRepo>,
+    scan: (u8, bool),
+    last_scan: Option<Instant>,
     /// The history row whose diff is being fetched.
     history_wanted: Option<usize>,
     tx: Sender<Msg>,
@@ -98,11 +114,18 @@ pub struct GitState {
 }
 
 impl GitState {
-    pub fn new(root: &Path, ctx: &egui::Context) -> Self {
+    pub fn new(root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
         let (tx, rx) = channel();
-        Self {
+        let repo = GitRepo::discover(root);
+        let mut g = Self {
+            repos: repo.iter().cloned().collect(),
+            main: repo.clone(),
+            repo_info: HashMap::new(),
+            root: root.to_path_buf(),
+            scan: (scan_depth, submodules),
+            last_scan: None,
             history_wanted: None,
-            repo: GitRepo::discover(root),
+            repo,
             tx,
             rx,
             ctx: ctx.clone(),
@@ -125,7 +148,61 @@ impl GitState {
             sidebar: Sidebar::Files,
             panel: Panel::default(),
             peek: None,
+        };
+        g.rescan();
+        g
+    }
+
+    /// Look for repositories in the project's folders (at most every 5 s).
+    fn rescan(&mut self) {
+        if self.scan.0 == 0 || self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
         }
+        self.last_scan = Some(Instant::now());
+        let (root, (depth, sub), tx, ctx) = (self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Repos(duet_core::git::scan_repos(&root, depth, sub)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The repository holding `path` (the innermost), else the current one.
+    pub fn repo_for(&self, path: &Path) -> Option<GitRepo> {
+        self.repos.iter().filter(|r| path.starts_with(&r.top)).max_by_key(|r| r.top.as_os_str().len()).cloned().or_else(|| self.repo.clone())
+    }
+
+    /// `bg` with the repository that holds `path`.
+    fn bg_for(&self, path: &Path, f: impl FnOnce(&GitRepo) -> Msg + Send + 'static) {
+        let Some(repo) = self.repo_for(path) else { return };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f(&repo));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A repository's short name: its folder, relative to the project when inside it.
+    pub fn repo_name(&self, top: &Path) -> String {
+        match top.strip_prefix(&self.root) {
+            Ok(r) if !r.as_os_str().is_empty() => r.to_string_lossy().replace('\\', "/"),
+            _ => top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| top.display().to_string()),
+        }
+    }
+
+    /// Show this repository in Source Control.
+    pub fn switch_repo(&mut self, top: &Path) {
+        if self.repo.as_ref().is_some_and(|r| r.top == top) {
+            return;
+        }
+        let Some(r) = self.repos.iter().find(|r| r.top == top).cloned() else { return };
+        self.repo = Some(r);
+        self.branch = self.repo_info.get(top).and_then(|(_, b)| b.clone());
+        self.entries.clear();
+        self.numstat.clear();
+        self.panel.selected = None;
+        self.panel.diff = None;
+        self.refresh_at = Some(Instant::now());
     }
 
     /// Run `f` with the repo on a thread; its message comes back through `tick`.
@@ -142,6 +219,7 @@ impl GitState {
     /// Ask for a status soon (files changed, a git command ran).
     pub fn refresh(&mut self) {
         self.refresh_at.get_or_insert(Instant::now() + Duration::from_millis(300));
+        self.rescan();
     }
 
     pub fn mark(&self, path: &Path, is_dir: bool) -> Option<char> {
@@ -206,6 +284,11 @@ impl CopaneApp {
     pub(super) fn git_tick(&mut self) {
         let g = &mut self.git;
         if g.repo.is_none() {
+            // Repositories in the project's folders may still turn up.
+            let msgs: Vec<Msg> = g.rx.try_iter().collect();
+            for m in msgs {
+                self.git_msg(m);
+            }
             return;
         }
         // Results.
@@ -219,7 +302,12 @@ impl CopaneApp {
         if due && !g.status_inflight {
             g.status_inflight = true;
             g.refresh_at = None;
-            g.bg(|r| Msg::Status(r.status()));
+            let (repos, tx, ctx) = (g.repos.clone(), g.tx.clone(), g.ctx.clone());
+            std::thread::spawn(move || {
+                let all = repos.iter().map(|r| (r.top.clone(), r.status())).collect();
+                let _ = tx.send(Msg::Status(all));
+                ctx.request_repaint();
+            });
         }
         if let Some(t) = g.refresh_at {
             g.ctx.request_repaint_after(t.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
@@ -232,7 +320,8 @@ impl CopaneApp {
             let g = &mut self.git;
             if !g.bases.contains_key(&path) && g.base_wanted.as_ref() != Some(&path) {
                 g.base_wanted = Some(path.clone());
-                g.bg(move |r| Msg::Base(path.clone(), r.index_text(&path)));
+                let p = path.clone();
+                g.bg_for(&p, move |r| Msg::Base(path.clone(), r.index_text(&path)));
             }
         }
         // Blame of the active file's text, a moment after typing stops.
@@ -248,7 +337,8 @@ impl CopaneApp {
                             g.blame_inflight = true;
                             g.blame_wanted = None;
                             let text = b.text.text();
-                            g.bg(move |r| {
+                            let p = path.clone();
+                            g.bg_for(&p, move |r| {
                                 let lines = r.blame(&path, Some(&text));
                                 Msg::Blame(path, version, Arc::new(lines))
                             });
@@ -268,30 +358,70 @@ impl CopaneApp {
     fn git_msg(&mut self, m: Msg) {
         let g = &mut self.git;
         match m {
-            Msg::Status(s) => {
+            Msg::Repos(found) => {
+                let mut tops: Vec<PathBuf> = self.git.repos.iter().map(|r| r.top.clone()).collect();
+                let mut repos: Vec<GitRepo> = self.git.main.iter().cloned().collect();
+                for top in found {
+                    if !repos.iter().any(|r| r.top == top) {
+                        repos.push(GitRepo { top });
+                    }
+                }
+                let mut new_tops: Vec<PathBuf> = repos.iter().map(|r| r.top.clone()).collect();
+                tops.sort();
+                new_tops.sort();
+                if tops != new_tops {
+                    let g = &mut self.git;
+                    g.repos = repos;
+                    if g.repo.as_ref().is_none_or(|r| !g.repos.iter().any(|x| x.top == r.top)) {
+                        g.repo = g.repos.first().cloned();
+                        g.entries.clear();
+                    }
+                    g.refresh_at = Some(Instant::now());
+                }
+            }
+            Msg::Status(all) => {
                 g.status_inflight = false;
                 g.last_status = Instant::now();
-                let Some((branch, entries)) = s else { return };
-                if entries == g.entries && branch == g.branch {
+                let cur = g.repo.as_ref().map(|r| r.top.clone()).unwrap_or_default();
+                let mut info = HashMap::new();
+                let mut current = None;
+                let mut all_entries: Vec<(PathBuf, StatusEntry)> = vec![];
+                for (top, st) in all {
+                    let Some((branch, entries)) = st else { continue };
+                    info.insert(top.clone(), (entries.len(), branch.clone()));
+                    all_entries.extend(entries.iter().cloned().map(|e| (top.clone(), e)));
+                    if top == cur {
+                        current = Some((branch, entries));
+                    }
+                }
+                let Some((branch, entries)) = current else { return };
+                if entries == g.entries && branch == g.branch && info == g.repo_info {
                     return;
                 }
+                g.repo_info = info;
                 g.branch = branch;
                 g.marks.clear();
                 g.dir_marks.clear();
-                let top = g.repo.as_ref().map(|r| r.top.clone()).unwrap_or_default();
-                for e in &entries {
+                // The tree's marks merge every repository's (folders show the strongest mark up
+                // to the project folder).
+                let root = g.root.clone();
+                for (top, e) in &all_entries {
                     let Some(mk) = mark_for(e.x, e.y) else { continue };
-                    g.marks.insert(e.path.clone(), mk);
+                    let stop = if top.starts_with(&root) { root.clone() } else { top.clone() };
+                    let slot = g.marks.entry(e.path.clone()).or_insert(mk);
+                    if mark_rank(mk) > mark_rank(*slot) {
+                        *slot = mk;
+                    }
                     let mut d = e.path.parent();
                     while let Some(dir) = d {
-                        if !dir.starts_with(&top) {
+                        if !dir.starts_with(&stop) {
                             break;
                         }
                         let slot = g.dir_marks.entry(dir.to_path_buf()).or_insert(mk);
                         if mark_rank(mk) > mark_rank(*slot) {
                             *slot = mk;
                         }
-                        if dir == top {
+                        if dir == stop {
                             break;
                         }
                         d = dir.parent();
@@ -302,7 +432,12 @@ impl CopaneApp {
                 // AI changes left to review.
                 let files = self.rv.review.files();
                 if !files.is_empty() {
-                    self.git.bg(move |r| Msg::HeadTexts(files.iter().map(|p| (p.clone(), r.head_text(p))).collect()));
+                    let repos: Vec<(PathBuf, GitRepo)> = files.iter().filter_map(|p| self.git.repo_for(p).map(|r| (p.clone(), r))).collect();
+                    let (tx, ctx) = (self.git.tx.clone(), self.git.ctx.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::HeadTexts(repos.iter().map(|(p, r)| (p.clone(), r.head_text(p))).collect()));
+                        ctx.request_repaint();
+                    });
                 }
                 let g = &mut self.git;
                 // The index may have changed: fetch bases again, and the panel's stats and diff.
@@ -578,7 +713,8 @@ impl CopaneApp {
         let next = apply_hunk(&base, &h);
         self.git.bases.insert(path.clone(), Some(Arc::new(next.clone())));
         self.git.base_gen += 1;
-        self.git.bg(move |r| Msg::Done { result: r.set_index_text(&path, &next).map(|_| "Staged the change".into()) });
+        let p = path.clone();
+        self.git.bg_for(&p, move |r| Msg::Done { result: r.set_index_text(&path, &next).map(|_| "Staged the change".into()) });
         self.after_peek_action();
     }
 
@@ -648,8 +784,8 @@ impl CopaneApp {
         let info = self.git.blames.get(&b.path).and_then(|(_, bl)| bl.get(line).cloned().flatten());
         match info {
             Some(i) if i.sha != NOT_COMMITTED => {
-                let (sha, title) = (i.sha.clone(), format!("{} · {}", &i.sha[..8], i.summary));
-                self.git.bg(move |r| Msg::Show { title, text: r.show(&sha, None) });
+                let (sha, title, path) = (i.sha.clone(), format!("{} · {}", &i.sha[..8], i.summary), b.path.clone());
+                self.git.bg_for(&path, move |r| Msg::Show { title, text: r.show(&sha, None) });
             }
             Some(_) => self.notify("This line is not committed yet", NoticeKind::Info),
             None => self.notify("No blame for this line yet", NoticeKind::Info),
@@ -672,6 +808,12 @@ impl CopaneApp {
                 self.git.file_blame = !self.git.file_blame;
             }
             "git.changes" => {
+                // It opens on the open file's repository.
+                if self.git.repos.len() > 1
+                    && let Some(top) = self.buffers.active().and_then(|b| self.git.repo_for(&b.path)).map(|r| r.top)
+                {
+                    self.git.switch_repo(&top);
+                }
                 self.tree_visible = true;
                 self.git.sidebar = Sidebar::Changes;
                 self.focus = Focus::Scm;
@@ -682,14 +824,55 @@ impl CopaneApp {
             "git.fileHistory" => {
                 let Some(b) = self.buffers.active() else { return true };
                 let (p, title) = (b.path.clone(), format!("History of {}", b.rel_path));
-                self.git.bg(move |r| Msg::Log { title, entries: r.log(Some(&p), 300), path: Some(p) });
+                let at = p.clone();
+                self.git.bg_for(&at, move |r| Msg::Log { title, entries: r.log(Some(&p), 300), path: Some(p) });
             }
             "git.branches" => self.git.bg(|r| Msg::Branches { list: r.branches(), delete: false }),
             "git.deleteBranch" => self.git.bg(|r| Msg::Branches { list: r.branches().into_iter().filter(|b| !b.current).collect(), delete: true }),
-            "git.pickRepo" => self.notify("Duet follows the repository of the open folder (several repositories: not yet)", NoticeKind::Info),
+            "git.pickRepo" => self.pick_repo(),
             _ => return false,
         }
         true
+    }
+
+    /// Source control: choose repository. Each with its branch and changed files.
+    fn pick_repo(&mut self) {
+        use super::tree_ops::{MenuAction, MenuItem};
+        if self.git.repos.len() < 2 {
+            self.notify("This project has one repository", NoticeKind::Info);
+            return;
+        }
+        let items = self
+            .git
+            .repos
+            .iter()
+            .map(|r| {
+                let (n, b) = self.git.repo_info.get(&r.top).cloned().unwrap_or((0, None));
+                let branch = b.map(|b| format!("  {} {}", style::icon::BRANCH, b.name)).unwrap_or_default();
+                MenuItem { label: format!("{}{branch}", self.git.repo_name(&r.top)), hint: if n > 0 { format!("● {n}") } else { String::new() }, enabled: true, action: MenuAction::ScmRepo(r.top.clone()) }
+            })
+            .collect();
+        let at = self.ctx.content_rect().center() - vec2(160.0, 80.0);
+        self.modal = Some(Modal::Menu { at, items, selected: Some(0) });
+    }
+
+    pub(super) fn show_repo(&mut self, top: PathBuf) {
+        self.git.switch_repo(&top);
+        self.tree_visible = true;
+        self.git.sidebar = Sidebar::Changes;
+        self.focus = Focus::Scm;
+        self.git.panel.list_focus = true;
+    }
+
+    /// n / Shift+N in Source Control: the next or previous repository.
+    fn cycle_repo(&mut self, d: isize) {
+        let n = self.git.repos.len() as isize;
+        if n < 2 {
+            return;
+        }
+        let cur = self.git.repo.as_ref().and_then(|c| self.git.repos.iter().position(|r| r.top == c.top)).unwrap_or(0) as isize;
+        let top = self.git.repos[((cur + d) % n + n) as usize % n as usize].top.clone();
+        self.git.switch_repo(&top);
     }
 
     pub(super) fn publish(&mut self, branch: String) {
@@ -789,7 +972,8 @@ impl CopaneApp {
         {
             self.git.history_wanted = Some(*selected);
             let (sha, path, i) = (e.sha.clone(), path.clone(), *selected);
-            self.git.bg(move |r| {
+            let at = path.clone().unwrap_or_else(|| self.git.repo.as_ref().map(|r| r.top.clone()).unwrap_or_default());
+            self.git.bg_for(&at, move |r| {
                 let text = r.show(&sha, path.as_deref());
                 Msg::HistoryDiff(i, sha, text)
             });
@@ -798,7 +982,8 @@ impl CopaneApp {
             && let Some(e) = entries.get(i)
         {
             let (sha, title, path) = (e.sha.clone(), format!("{} · {}", e.sha, e.subject), path.clone());
-            self.git.bg(move |r| Msg::Show { title, text: r.show(&sha, path.as_deref()) });
+            let at = path.clone().unwrap_or_else(|| self.git.repo.as_ref().map(|r| r.top.clone()).unwrap_or_default());
+            self.git.bg_for(&at, move |r| Msg::Show { title, text: r.show(&sha, path.as_deref()) });
         }
     }
 
@@ -1037,7 +1222,8 @@ impl CopaneApp {
 
     pub(super) fn file_history(&mut self, path: PathBuf) {
         let title = format!("History of {}", path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy());
-        self.git.bg(move |r| Msg::Log { title, entries: r.log(Some(&path), 300), path: Some(path) });
+        let at = path.clone();
+        self.git.bg_for(&at, move |r| Msg::Log { title, entries: r.log(Some(&path), 300), path: Some(path) });
     }
 
     /// Right-click on a file in the panel.
@@ -1072,7 +1258,7 @@ impl CopaneApp {
         }
         let pressed = ui.input_mut(|i| {
             let mut out = None;
-            for k in [Key::ArrowUp, Key::ArrowDown, Key::J, Key::K, Key::Space, Key::S, Key::A, Key::R, Key::Enter, Key::C, Key::M, Key::V, Key::P, Key::U, Key::B, Key::G, Key::Escape, Key::Tab] {
+            for k in [Key::ArrowUp, Key::ArrowDown, Key::J, Key::K, Key::Space, Key::S, Key::A, Key::R, Key::Enter, Key::C, Key::M, Key::V, Key::P, Key::U, Key::B, Key::G, Key::N, Key::Escape, Key::Tab] {
                 for m in [Modifiers::NONE, Modifiers::SHIFT] {
                     if out.is_none() && i.consume_key(m, k) {
                         out = Some((k, m.shift));
@@ -1129,6 +1315,7 @@ impl CopaneApp {
                 let ctx = self.ctx.clone();
                 self.run("git.history", &ctx);
             }
+            (Key::N, shift) => self.cycle_repo(if shift { -1 } else { 1 }),
             (Key::Escape, false) => self.focus = Focus::Editor,
             _ => {}
         }
@@ -1139,6 +1326,24 @@ impl CopaneApp {
         let mut action: Action = None;
         self.scm_keys(ui);
         Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+            // Several repositories: a tab each, with its count of changed files.
+            if self.git.repos.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for r in self.git.repos.clone() {
+                        let n = self.git.repo_info.get(&r.top).map_or(0, |(n, _)| *n);
+                        let label = format!("{}{}", self.git.repo_name(&r.top), if n > 0 { format!(" {n}") } else { String::new() });
+                        let on = r.top == repo_top;
+                        let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { c(col::TEXT) } else { c(col::DIM) }))
+                            .fill(if on { c(col::SEGMENT_BG) } else { Color32::TRANSPARENT });
+                        if ui.add(b).on_hover_text("Show this repository (n / Shift+N)").clicked() {
+                            let top = r.top.clone();
+                            action = Some(Box::new(move |a: &mut Self| a.git.switch_repo(&top)));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
             // Commit message.
             let msg_id = egui::Id::unique("duet-commit-message");
             // In the message: Esc and Tab go to the file list.

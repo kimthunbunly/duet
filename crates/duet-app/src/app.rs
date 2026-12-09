@@ -219,7 +219,7 @@ impl CopaneApp {
             nav: duet_core::nav::NavHistory::new(),
             fmt_job: None,
             ctx: ctx.clone(),
-            git: git::GitState::new(&root, ctx),
+            git: git::GitState::new(&root, ctx, config.git.scan_depth, config.git.detect_submodules),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&root, &config, ctx),
             caret_rect: None,
@@ -681,7 +681,7 @@ impl CopaneApp {
         let old = self.root.clone();
         self.rv.save_now(&old);
         self.rv = review::ReviewState::new(&root);
-        self.git = git::GitState::new(&root, ctx);
+        self.git = git::GitState::new(&root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&root, &self.config, ctx);
         self.root = root;
