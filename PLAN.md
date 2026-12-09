@@ -141,7 +141,7 @@ undo of a single change from the turns dialog (the peek does that per file).
   workspace that keeps running in the background (agent alerts, turn ends, file changes, git);
   restart brings every tab back; closing the window asks each project with unsaved work.
 - Done since: Markdown preview, image tabs, auto-update, perf tests in CI, SEARCH tab.
-- To do: AI tabs in the restart state.
+- Done: AI tabs come back after a restart (agents resume their Claude conversation; worktree tabs whose folder is gone are left out).
 
 ### Phase 9: behaviour parity with copane
 Every function and behaviour must match copane (user requirement, 2026-12-09); the redesign

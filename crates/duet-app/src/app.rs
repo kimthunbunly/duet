@@ -250,7 +250,7 @@ impl CopaneApp {
         app.focus = if open.is_some() { Focus::Editor } else if app.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };
         app.restore_recovery();
         match restored {
-            Some(st) if !st.files.is_empty() => app.restore_tabs(&st),
+            Some(st) if !st.files.is_empty() || st.ai.is_some() => app.restore_tabs(&st),
             _ => {
                 if let Some(p) = open {
                     app.open_file(&p);

@@ -69,7 +69,7 @@ impl CopaneApp {
             Leave::Restart => {
                 let active = self.buffers.active().map(|b| b.path.clone());
                 let projects = self.project_tabs.iter().map(|t| t.root.clone()).filter(|r| *r != self.root).collect();
-                let st = RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: None, projects };
+                let st = RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: self.ai.snapshot(), projects };
                 let file = state::restore_file_for(std::process::id());
                 let started = state::write_restore(&file, &st).and_then(|()| {
                     let exe = std::env::current_exe()?;
@@ -88,6 +88,9 @@ impl CopaneApp {
 
     /// After a restart: the tabs come back, then the active one.
     pub(super) fn restore_tabs(&mut self, st: &RestoreState) {
+        if let Some(ai) = st.ai.clone() {
+            self.ai.restore(ai);
+        }
         for p in &st.files {
             let _ = self.buffers.open(p);
         }

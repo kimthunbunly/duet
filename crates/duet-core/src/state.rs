@@ -229,12 +229,60 @@ pub struct RestoreState {
     pub active: Option<PathBuf>,
     #[serde(default)]
     pub root: Option<PathBuf>,
-    /// The AI pane's tabs (opaque to this module).
-    #[serde(default)]
-    pub ai: Option<serde_json::Value>,
+    /// The AI pane's tabs.
+    #[serde(default, deserialize_with = "lenient_ai")]
+    pub ai: Option<SavedAi>,
     /// The window's other project tabs.
     #[serde(default)]
     pub projects: Vec<PathBuf>,
+}
+
+/// The AI pane's tabs to open again after a restart (copane's `RestoreState["ai"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAi {
+    pub tabs: Vec<SavedTab>,
+    /// Index of the visible tab.
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// One AI pane tab: an agent CLI (with its Claude conversation), a shell, or a dev server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub name: String,
+    /// "agent", "terminal" or "service".
+    pub kind: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<PathBuf>,
+    #[serde(default)]
+    pub claude_session: Option<String>,
+}
+
+impl SavedAi {
+    /// The tabs that can open again: those whose folder is gone (a removed worktree) are left
+    /// out, and the visible one stays visible when it is kept.
+    pub fn restorable(&self) -> Option<SavedAi> {
+        let shown = self.tabs.get(self.active);
+        let kept: Vec<SavedTab> = self.tabs.iter().filter(|t| t.cwd.is_dir()).cloned().collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let active = shown.and_then(|s| kept.iter().position(|t| t == s)).unwrap_or(0);
+        Some(SavedAi { tabs: kept, active })
+    }
+}
+
+/// A malformed `ai` entry is nothing to restore, not a reason to lose the rest.
+fn lenient_ai<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SavedAi>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// The environment variable a restarted Duet finds its restore file in.
@@ -364,5 +412,30 @@ mod tests {
         assert_eq!(ago(0, 5 * 60_000), "5m ago");
         assert_eq!(ago(0, 3 * 3_600_000), "3h ago");
         assert_eq!(ago(0, 2 * 86_400_000), "2d ago");
+    }
+
+    #[test]
+    fn ai_tabs_round_trip_and_filter() {
+        let here = std::env::temp_dir();
+        let tab = |name: &str, cwd: &Path| SavedTab {
+            name: name.into(),
+            kind: "agent".into(),
+            command: "claude".into(),
+            args: vec![],
+            cwd: cwd.to_path_buf(),
+            branch: None,
+            worktree: None,
+            claude_session: Some("abc".into()),
+        };
+        let ai = SavedAi { tabs: vec![tab("a", &here), tab("gone", Path::new("/no/such/dir/duet")), tab("b", &here)], active: 2 };
+        let st = RestoreState { ai: Some(ai.clone()), ..Default::default() };
+        let back: RestoreState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.ai, Some(ai.clone()));
+        let kept = ai.restorable().unwrap();
+        assert_eq!(kept.tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(kept.active, 1);
+        // A malformed entry loses only the AI tabs.
+        let bad: RestoreState = serde_json::from_str(r#"{"files":["/x"],"ai":{"tabs":3}}"#).unwrap();
+        assert_eq!((bad.ai, bad.files.len()), (None, 1));
     }
 }

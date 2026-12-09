@@ -128,6 +128,8 @@ pub struct AiPane {
     wt_rx: std::sync::mpsc::Receiver<WtMsg>,
     /// A notice from the + menu, shown by the next frame.
     pending_notice: Option<(String, bool)>,
+    /// The tabs open before a restart, opened instead of the default agent.
+    restore: Option<duet_core::state::SavedAi>,
 }
 
 /// Git work for worktree agents, finished on a thread.
@@ -146,7 +148,7 @@ impl AiPane {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
         let repo = duet_core::git::GitRepo::discover(&root);
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None }
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -155,8 +157,62 @@ impl AiPane {
             return;
         }
         self.started = true;
+        if let Some(saved) = self.restore.take().and_then(|a| a.restorable()) {
+            for t in saved.tabs {
+                let kind = match t.kind.as_str() {
+                    "terminal" => Kind::Terminal,
+                    "service" => Kind::Service { command: t.command },
+                    _ => Kind::Agent { command: t.command, args: t.args, claude_session: t.claude_session },
+                };
+                self.add(t.name, kind, t.cwd, size, cell);
+                if let Some(s) = self.sessions.last_mut() {
+                    s.branch = t.branch;
+                    s.worktree = t.worktree;
+                }
+            }
+            self.active = saved.active.min(self.sessions.len().saturating_sub(1));
+            if !self.sessions.is_empty() {
+                return;
+            }
+        }
         let (cmd, args) = (self.config.command.clone(), self.config.args.clone());
         self.add_agent(cmd, args, size, cell);
+    }
+
+    /// After a restart: open these tabs (when the pane first shows) instead of the default agent.
+    pub fn restore(&mut self, saved: duet_core::state::SavedAi) {
+        if !self.started {
+            self.restore = Some(saved);
+        }
+    }
+
+    /// The open tabs, to open again after a restart.
+    pub fn snapshot(&self) -> Option<duet_core::state::SavedAi> {
+        if self.sessions.is_empty() {
+            return self.restore.clone();
+        }
+        let tabs = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let (kind, command, args, claude_session) = match &s.kind {
+                    Kind::Agent { command, args, claude_session } => ("agent", command.clone(), args.clone(), claude_session.clone()),
+                    Kind::Terminal => ("terminal", String::new(), vec![], None),
+                    Kind::Service { command } => ("service", command.clone(), vec![], None),
+                };
+                duet_core::state::SavedTab {
+                    name: s.name.clone(),
+                    kind: kind.into(),
+                    command,
+                    args,
+                    cwd: s.cwd.clone(),
+                    branch: s.branch.clone(),
+                    worktree: s.worktree.clone(),
+                    claude_session,
+                }
+            })
+            .collect();
+        Some(duet_core::state::SavedAi { tabs, active: self.active })
     }
 
     fn cell(&self) -> Cell {
