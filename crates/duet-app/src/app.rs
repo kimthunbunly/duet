@@ -6,15 +6,15 @@ use crate::editor_view::{self, EditorView};
 use crate::keys::key_string;
 use crate::style::c;
 use crate::watcher::FileWatcher;
-use copane_core::buffers::{BufferId, BufferStore, DiskChange};
-use copane_core::config::{Config, config_path, load_config};
-use copane_core::files::{WalkResult, walk_files};
-use copane_core::fuzzy::{FuzzyMatch, fuzzy_filter};
-use copane_core::icons::icon_for;
-use copane_core::keymap::{Keymap, Layer, pretty_keys};
-use copane_core::theme::ui as col;
-use copane_core::tree::TreeModel;
-use copane_core::commands;
+use duet_core::buffers::{BufferId, BufferStore, DiskChange};
+use duet_core::config::{Config, config_path, config_read_path, load_config};
+use duet_core::files::{WalkResult, walk_files};
+use duet_core::fuzzy::{FuzzyMatch, fuzzy_filter};
+use duet_core::icons::icon_for;
+use duet_core::keymap::{Keymap, Layer, pretty_keys};
+use duet_core::theme::ui as col;
+use duet_core::tree::TreeModel;
+use duet_core::commands;
 use egui::{Align2, Event, FontId, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,7 +97,7 @@ pub struct CopaneApp {
 impl CopaneApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open: Option<PathBuf>) -> Self {
         crate::style::install(&cc.egui_ctx);
-        let (config, warning) = load_config(&config_path());
+        let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let tree = TreeModel::new(&root, config.tree.show_ignored);
         let mut app = Self {
@@ -298,7 +298,7 @@ impl CopaneApp {
             }
             "edit.selectAll" => {
                 let n = t.len_chars();
-                t.selections = vec![copane_core::text::Selection { anchor: 0, head: n }];
+                t.selections = vec![duet_core::text::Selection { anchor: 0, head: n }];
             }
             "edit.copy" => ctx.copy_text(editor_view::copy_text(t)),
             "edit.cut" => {
@@ -776,7 +776,7 @@ impl CopaneApp {
         }
         let file_list = if matches!(modal, Modal::Picker { .. }) { self.file_list() } else { None };
         let width = 560.0f32.min(ctx.content_rect().width() - 40.0);
-        egui::Area::new(egui::Id::unique("copane-modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 60.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("duet-modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 60.0)).show(ctx, |ui| {
             Frame::popup(ui.style()).fill(c(col::PANEL_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.set_width(width);
                 match &mut modal {
@@ -986,8 +986,8 @@ impl eframe::App for CopaneApp {
             self.notice = None;
         }
         let title = match self.buffers.active() {
-            Some(b) => format!("{}{} — {} — copane", if b.maybe_dirty() && b.dirty() { "● " } else { "" }, b.name, crate::short_root(&self.root)),
-            None => format!("{} — copane", crate::short_root(&self.root)),
+            Some(b) => format!("{}{} — {} — Duet", if b.maybe_dirty() && b.dirty() { "● " } else { "" }, b.name, crate::short_root(&self.root)),
+            None => format!("{} — Duet", crate::short_root(&self.root)),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

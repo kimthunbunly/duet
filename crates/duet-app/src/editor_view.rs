@@ -3,10 +3,10 @@
 //! `editor/CodeEditorRenderable.ts`; highlighting and decorations come in phase 3.
 
 use crate::style::c;
-use copane_core::buffers::Buffer;
-use copane_core::config::{CursorStyle, EditorConfig};
-use copane_core::text::{EditKind, Selection, TextBuffer};
-use copane_core::theme::ui as col;
+use duet_core::buffers::Buffer;
+use duet_core::config::{CursorStyle, EditorConfig};
+use duet_core::text::{EditKind, Selection, TextBuffer};
+use duet_core::theme::ui as col;
 use egui::{Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
 pub const TAB: usize = 4;
@@ -321,7 +321,7 @@ impl EditorView<'_> {
                     let next = t.char_at(s.end());
                     let prev = s.start().checked_sub(1).and_then(|p| t.char_at(p));
                     next.is_none_or(|c| c.is_whitespace() || ")]}>,;".contains(c))
-                        && !(quote && prev.is_some_and(copane_core::text::is_word))
+                        && !(quote && prev.is_some_and(duet_core::text::is_word))
                 });
                 if wraps {
                     let before: Vec<Selection> = t.selections.clone();

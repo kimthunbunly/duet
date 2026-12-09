@@ -1,4 +1,4 @@
-//! egui key events → copane key strings ("ctrl+shift+p", "cmd+k", "alt+`").
+//! egui key events → key strings ("ctrl+shift+p", "cmd+k", "alt+`").
 
 use egui::{Key, Modifiers};
 

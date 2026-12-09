@@ -1,6 +1,6 @@
-//! User configuration: `~/.config/copane/config.json` (JSON with comments and trailing commas),
-//! the same file and keys as copane's `config/schema.ts`. Missing keys take their defaults; a file
-//! that fails to parse is ignored with a warning.
+//! User configuration: `~/.config/duet/config.json` (JSON with comments and trailing commas),
+//! the same keys as copane's `config/schema.ts` (copane's file is read while Duet has none).
+//! Missing keys take their defaults; a file that fails to parse is ignored with a warning.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -116,7 +116,7 @@ pub struct EditorConfig {
     pub format_on_save: bool,
     pub smooth_scrolling: bool,
     pub copy_on_select: bool,
-    /// New in copane-rs: the editor font size in points.
+    /// New in Duet: the editor font size in points.
     pub font_size: f32,
 }
 
@@ -249,14 +249,24 @@ impl KeyStyle {
     }
 }
 
-/// `$XDG_CONFIG_HOME/copane/config.json`, else `~/.config/copane/config.json` (as copane).
-pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+fn config_base() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("copane").join("config.json")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Duet's own config: `$XDG_CONFIG_HOME/duet/config.json`, else `~/.config/duet/config.json`.
+pub fn config_path() -> PathBuf {
+    config_base().join("duet").join("config.json")
+}
+
+/// The config to read: Duet's, or copane's (same keys) while Duet has none yet.
+pub fn config_read_path() -> PathBuf {
+    let own = config_path();
+    let copane = config_base().join("copane").join("config.json");
+    if !own.exists() && copane.exists() { copane } else { own }
 }
 
 /// The path with the home folder shown as `~`.

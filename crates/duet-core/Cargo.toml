@@ -1,5 +1,5 @@
 [package]
-name = "copane-core"
+name = "duet-core"
 version = "0.1.0"
 edition = "2024"
 

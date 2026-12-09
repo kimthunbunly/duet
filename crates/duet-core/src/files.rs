@@ -245,7 +245,7 @@ pub(crate) mod tests {
         impl Dir {
             pub fn new() -> Self {
                 let p = std::env::temp_dir().join(format!(
-                    "copane-test-{}-{}",
+                    "duet-test-{}-{}",
                     std::process::id(),
                     N.fetch_add(1, Ordering::Relaxed)
                 ));

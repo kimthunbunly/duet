@@ -1,6 +1,6 @@
-//! egui look: Claude-dark colours from `copane_core::theme`, the bundled Caskaydia Nerd Font.
+//! egui look: Claude-dark colours from `duet_core::theme`, the bundled Caskaydia Nerd Font.
 
-use copane_core::theme::{Rgba, ui};
+use duet_core::theme::{Rgba, ui};
 use egui::{Color32, FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ pub fn install(ctx: &egui::Context) {
     v.override_text_color = Some(c(ui::TEXT));
     v.selection.bg_fill = c(ui::SELECTION_BG);
     v.selection.stroke.color = c(ui::TEXT);
-    v.hyperlink_color = c(copane_core::theme::claude::PERIWINKLE);
+    v.hyperlink_color = c(duet_core::theme::claude::PERIWINKLE);
     v.window_stroke.color = c(ui::BORDER);
     v.widgets.noninteractive.bg_stroke.color = c(ui::DIVIDER);
     v.widgets.noninteractive.bg_fill = c(ui::PANEL_BG);

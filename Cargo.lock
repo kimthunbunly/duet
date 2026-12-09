@@ -667,32 +667,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "copane-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "copane-core",
- "eframe",
- "egui",
- "notify",
- "rfd",
-]
-
-[[package]]
-name = "copane-core"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "ignore",
- "json5",
- "ropey",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -857,6 +831,32 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "duet-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "duet-core",
+ "eframe",
+ "egui",
+ "notify",
+ "rfd",
+]
+
+[[package]]
+name = "duet-core"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "ignore",
+ "json5",
+ "ropey",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "ecolor"

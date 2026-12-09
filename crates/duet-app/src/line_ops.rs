@@ -2,7 +2,7 @@
 //! duplicate, delete, comment, trim. Each works on the lines touched by any selection and is one
 //! undo step.
 
-use copane_core::text::{EditKind, Selection, TextBuffer};
+use duet_core::text::{EditKind, Selection, TextBuffer};
 
 const INDENT: &str = "    ";
 

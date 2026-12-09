@@ -1,17 +1,17 @@
 [package]
-name = "copane-app"
+name = "duet-app"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 arboard = "3.7.0"
-copane-core = { path = "../copane-core" }
+duet-core = { path = "../duet-core" }
 eframe = "0.38.0"
 egui = "0.38.0"
 notify = "9.0.0"
 rfd = "0.18.0"
 
 [[bin]]
-name = "copane"
+name = "duet"
 path = "src/main.rs"

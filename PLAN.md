@@ -1,16 +1,16 @@
-# copane-rs: porting copane to a native Rust desktop app
+# Duet: porting copane to a native Rust desktop app
 
 copane (`../copane`) is a terminal code editor written in TypeScript on Bun + OpenTUI (React), about 24k
 lines in `src/`. It puts an editor and an AI coding CLI (Claude Code by default) side by side and
 wires them together: send context with Ctrl+L, watch edits reload live, review / accept / undo what
 the AI changed, git and language servers built in.
 
-copane-rs keeps that product and its behaviour (keys, config file, state folders), but runs as a
+Duet keeps that product and its behaviour (keys, config file, state folders), but runs as a
 **native windowed application** instead of inside a terminal.
 
 ## Stack decisions
 
-| Concern | copane (TS) | copane-rs | Why |
+| Concern | copane (TS) | Duet | Why |
 | --- | --- | --- | --- |
 | UI | OpenTUI React in a terminal | **egui / eframe** (wgpu/glow) | Mature, cross-platform (macOS, Linux, Windows), immediate mode is easy to port component by component. The core crates know nothing of egui, so the UI can be swapped (e.g. GPUI) later. |
 | Text buffer | OpenTUI textarea | **ropey** rope + own undo stack | Fast edits in large files, cheap snapshots for undo. |
@@ -20,20 +20,20 @@ copane-rs keeps that product and its behaviour (keys, config file, state folders
 | Watcher | `fs.watch` | **notify** (debounced) | Cross-platform. |
 | Git | `git` CLI | `git` CLI (same commands) | Behaviour identical to copane; `gix` can replace hot paths later. |
 | LSP | own JSON-RPC client | **lsp-types** + own stdio JSON-RPC | Same server table (`lsp/servers.ts`). |
-| Config | zod schema, JSONC | **serde** + **json5** (comments, trailing commas) | Same file: `~/.config/copane/config.json`. |
+| Config | zod schema, JSONC | **serde** + **json5** (comments, trailing commas) | `~/.config/duet/config.json`, same keys; copane's file is read until Duet has one. |
 | Markdown preview | `marked` + own renderer | **pulldown-cmark** → egui | |
 | Clipboard | OSC 52 / pbcopy | **arboard** | |
 
 ## Workspace layout
 
 ```
-copane-rs/
+duet/
   crates/
-    copane-core/   UI-agnostic logic: config, theme, fuzzy, ignore, file tree, buffers, keymap, commands
-    copane-term/   PTY + terminal emulator (phase 4)
-    copane-git/    git commands, status, hunks, blame (phase 6)
-    copane-lsp/    language-server client (phase 7)
-    copane-app/    the egui application (binary: copane)
+    duet-core/   UI-agnostic logic: config, theme, fuzzy, ignore, file tree, buffers, keymap, commands
+    duet-term/   PTY + terminal emulator (phase 4)
+    duet-git/    git commands, status, hunks, blame (phase 6)
+    duet-lsp/    language-server client (phase 7)
+    duet-app/    the egui application (binary: duet)
 ```
 
 ## Phases
@@ -58,7 +58,7 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 - File tree with icons, ignored entries faded, click / keyboard navigation.
 - Tabs, editor view with gutter, caret, selection, mouse + keyboard editing, scrolling, save.
 - Status bar (file, cursor position, notices), Ctrl+P file picker, F1 command palette.
-- `copane [path]` CLI argument, open folder dialog.
+- `duet [path]` CLI argument, open folder dialog.
 
 ### Phase 3: editor depth (port of `editor/`)
 - Tree-sitter highlighting with copane's `highlights.scm` and syntax theme.
@@ -67,7 +67,7 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 - Reload from disk, conflict bar (merge both / compare / use disk / keep mine), `merge.ts` three-way merge.
 
 ### Phase 4: AI pane (port of `ai/TerminalPane.tsx`, `AgentProcess.ts`, `sendToAgent.ts`, `services.ts`)
-- `copane-term`: PTY spawn of `ai.command`, alacritty_terminal grid, renderer in egui, input encoding,
+- `duet-term`: PTY spawn of `ai.command`, alacritty_terminal grid, renderer in egui, input encoding,
   resize, scrollback, selection + copy, links (`file:line`, URLs).
 - Tabs: agents, shell terminals, dev servers (package.json dev scripts, compose); error detection (✗).
 - Ctrl+L send context (`@file#L10-20` + snippet), save-before-AI, notify when the AI finishes.
@@ -95,7 +95,7 @@ Each phase ends with something runnable and `cargo test` / `cargo clippy` clean.
 
 ## Porting rules
 - Behaviour, key bindings and config keys follow copane; the README of copane is the spec.
-- UI-free logic goes in `copane-core` (or the phase's crate) with unit tests, mirroring `copane/test/`.
+- UI-free logic goes in `duet-core` (or the phase's crate) with unit tests, mirroring `copane/test/`.
 - A UI action must never take the app down (copane's `safely()`): errors become notices.
 - Things that existed only because of terminal limits (Alt stand-ins for keys terminals can't send,
   Nerd Font install, image protocols, width-method hacks) are dropped; real key combos are used,
