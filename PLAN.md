@@ -1,6 +1,6 @@
 # Duet: porting copane to a native Rust desktop app
 
-copane (`../copane`) is a terminal code editor written in TypeScript on Bun + OpenTUI (React), about 24k
+copane is a terminal code editor written in TypeScript on Bun + OpenTUI (React), about 24k
 lines in `src/`. It puts an editor and an AI coding CLI (Claude Code by default) side by side and
 wires them together: send context with Ctrl+L, watch edits reload live, review / accept / undo what
 the AI changed, git and language servers built in.

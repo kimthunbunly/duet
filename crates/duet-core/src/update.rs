@@ -21,8 +21,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 /// The GitHub repository releases come from.
-// TODO: set the real "owner/name" once Duet's repository is public.
-pub const REPO: &str = "OWNER/duet";
+pub const REPO: &str = "kimthunbunly/duet";
 
 /// How long one check covers, for every running Duet.
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
