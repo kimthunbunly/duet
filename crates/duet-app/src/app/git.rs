@@ -38,6 +38,8 @@ pub enum Msg {
     Show { title: String, text: String },
     Branches { list: Vec<Branch>, delete: bool },
     DeleteFailed { name: String, error: String, unmerged: bool },
+    /// HEAD's text of the files with unreviewed AI changes (None: not in HEAD).
+    HeadTexts(Vec<(PathBuf, Option<String>)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +293,13 @@ impl CopaneApp {
                     }
                 }
                 g.entries = entries;
+                // Committing accepts (copane's `followGit`): files now as HEAD has them have no
+                // AI changes left to review.
+                let files = self.rv.review.files();
+                if !files.is_empty() {
+                    self.git.bg(move |r| Msg::HeadTexts(files.iter().map(|p| (p.clone(), r.head_text(p))).collect()));
+                }
+                let g = &mut self.git;
                 // The index may have changed: fetch bases again, and the panel's stats and diff.
                 g.bases.clear();
                 g.base_wanted = None;
@@ -384,6 +393,19 @@ impl CopaneApp {
             }
             Msg::Show { title, text } => self.modal = Some(Modal::Compare { title, rows: diff_rows(&text) }),
             Msg::Branches { list, delete } => self.modal = Some(Modal::Branches { query: String::new(), selected: 0, list, delete }),
+            Msg::HeadTexts(list) => {
+                let lf = |t: &str| t.replace("\r\n", "\n");
+                for (path, head) in list {
+                    let Some(head) = head else { continue };
+                    let now = match self.buffers.by_path(&path) {
+                        Some(b) => Some(b.text.text()),
+                        None => std::fs::read_to_string(&path).ok(),
+                    };
+                    if now.is_some_and(|n| lf(&n) == lf(&head)) {
+                        self.rv.review.accept_file(&path);
+                    }
+                }
+            }
             Msg::DeleteFailed { name, error, unmerged } => {
                 if unmerged {
                     self.modal = Some(Modal::Confirm {

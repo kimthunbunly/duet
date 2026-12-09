@@ -162,7 +162,7 @@ changes looks only. An audit (2026-12-09) found these gaps, in priority order:
 6. Navigation history (`nav.back` / `nav.forward`), recorded on every jump.
 7. ✅ Ask-AI actions type the prompt without submitting, copane's wording; quick fix offers
    "Ask AI to fix".
-8. Committing accepts AI changes (review follows git).
+8. ✅ Committing accepts AI changes (review follows git).
 9. Ctrl+P `@` / `#` / `:` modes, recent files first, `ctrl+o` symbols, regex symbol fallback.
 10. Mouse: Ctrl/Alt-click definition, gutter click / drag selects lines, marker click peeks,
     middle-click closes tabs, wheel over tabs cycles.
