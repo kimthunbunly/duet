@@ -87,6 +87,8 @@ pub struct AiPane {
     config: AiConfig,
     services: Option<Vec<Service>>,
     pub menu_open: bool,
+    /// The row the keyboard is on in the "+" menu.
+    menu_sel: usize,
     /// Option+key was sent as Meta: drop the character macOS types for it.
     skip_text: bool,
     started: bool,
@@ -101,7 +103,7 @@ fn now_ms() -> u64 {
 
 impl AiPane {
     pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, skip_text: false, started: false, ctx, pending_submit: None }
+        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx, pending_submit: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -391,7 +393,8 @@ impl AiPane {
         let mut out = PaneOutput::default();
         let cell = self.cell();
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-        self.header(ui, focused, &cell, &mut out);
+        let menu_was_open = self.menu_open;
+        self.header(ui, focused, &cell, events, &mut out);
         let rect = ui.available_rect_before_wrap();
         let pad = 6.0;
         let inner = rect.shrink(pad);
@@ -418,8 +421,8 @@ impl AiPane {
         };
         t.resize(cols, rows, cell.w as u16, cell.h as u16);
 
-        // ---- input ----
-        if focused {
+        // ---- input ---- (the "+" menu takes the keys while it is open)
+        if focused && !menu_was_open {
             if matches!(s.kind, Kind::Agent { .. }) && s.cwd == self.root {
                 for ev in events {
                     match ev {
@@ -760,17 +763,12 @@ impl AiPane {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, focused: bool, cell: &Cell, out: &mut PaneOutput) {
+    fn header(&mut self, ui: &mut egui::Ui, focused: bool, cell: &Cell, events: &[Event], out: &mut PaneOutput) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), crate::style::HEADER_H), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, c(col::PANEL_BG));
         painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, if focused { c(col::BORDER_FOCUSED) } else { c(col::DIVIDER) }));
-        // The pane's name: this is where the AI lives.
-        painter.text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, crate::style::icon::SPARKLE, FontId::monospace(14.0), c(col::AI_EDIT));
-        let title = painter.layout_job(crate::style::caps("AI", if focused { c(col::TEXT) } else { c(col::HEADER_FG) }));
-        let tw = title.size().x;
-        painter.galley(pos2(rect.left() + 34.0, rect.center().y - title.size().y / 2.0), title, c(col::TEXT));
-        let mut x = rect.left() + 34.0 + tw + 14.0;
+        let mut x = rect.left() + 8.0;
         let mut activate = None;
         let mut close = None;
         for (i, s) in self.sessions.iter().enumerate() {
@@ -820,9 +818,10 @@ impl AiPane {
         }
         painter.text(plus.center(), Align2::CENTER_CENTER, crate::style::icon::ADD, FontId::monospace(14.0), c(if plus_resp.hovered() { col::TEXT } else { col::DIM }));
         if plus_resp.clicked() {
-            self.menu_open = !self.menu_open;
             if self.menu_open {
-                self.services = Some(ai::services_for(&self.root, &self.config.services));
+                self.menu_open = false;
+            } else {
+                self.open_menu();
             }
         }
         // ✗ Fix with AI on a terminal showing an error.
@@ -844,51 +843,103 @@ impl AiPane {
             self.close_active();
         }
         if self.menu_open {
-            self.menu(ui, plus, cell);
+            self.menu(ui, plus, cell, if focused { events } else { &[] });
         }
     }
 
-    fn menu(&mut self, ui: &mut egui::Ui, plus: Rect, cell: &Cell) {
-        let at = plus.left_bottom();
-        let mut items: Vec<(String, Option<String>, Action)> = vec![];
-        items.push((format!("New {}", self.config.command), None, Action::Agent(self.config.command.clone(), self.config.args.clone())));
+    /// The "+" menu: agents, a terminal, and the project's dev servers, in sections. Arrows and
+    /// Enter pick, Escape closes.
+    fn menu(&mut self, ui: &mut egui::Ui, plus: Rect, cell: &Cell, events: &[Event]) {
+        use crate::style::icon;
+        let mac = cfg!(target_os = "macos");
+        let keys = |combo: &str| duet_core::keymap::pretty_keys(combo, mac);
+        // (section, icon, label, detail, hint, running, action)
+        let mut items: Vec<(&str, &str, String, String, String, bool, Action)> = vec![];
+        let agent_detail = |cmd: &str, args: &[String]| if args.is_empty() { cmd.to_string() } else { format!("{cmd} {}", args.join(" ")) };
+        items.push(("AGENTS", icon::ROBOT, display_name(&self.config.command), agent_detail(&self.config.command, &self.config.args), keys("ctrl+alt+n"), false, Action::Agent(self.config.command.clone(), self.config.args.clone())));
         for a in &self.config.agents {
-            items.push((format!("New {}", a.name), None, Action::Agent(a.command.clone(), a.args.clone())));
+            items.push(("AGENTS", icon::ROBOT, a.name.clone(), agent_detail(&a.command, &a.args), String::new(), false, Action::Agent(a.command.clone(), a.args.clone())));
         }
-        items.push(("New terminal".into(), Some("Alt+`".into()), Action::Terminal));
+        items.push(("TERMINAL", icon::TERMINAL, "New terminal".into(), String::new(), keys("alt+`"), false, Action::Terminal));
         for s in self.services.clone().unwrap_or_default() {
             let running = self.sessions.iter().any(|o| matches!(&o.kind, Kind::Service { command } if *command == s.command) && o.cwd == s.cwd);
-            items.push((format!("{} Run {}", if running { "●" } else { "▶" }, s.name), Some(s.command.clone()), Action::Service(s)));
+            items.push(("DEV SERVERS", icon::PLAY, s.name.clone(), s.command.clone(), String::new(), running, Action::Service(s)));
         }
+        let n = items.len();
+        self.menu_sel = self.menu_sel.min(n.saturating_sub(1));
         let mut chosen = None;
-        let area = egui::Area::new(ui.scope_id().with("ai-menu")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).fill(c(col::PANEL_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).show(ui, |ui| {
-                ui.set_min_width(260.0);
-                for (i, (label, hint, _)) in items.iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 3.0, c(col::SELECTION_BG));
-                    }
-                    ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c(col::TEXT));
-                    if let Some(h) = hint {
-                        ui.painter().text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, h, FontId::monospace(11.0), c(col::DIM));
-                    }
-                    if resp.clicked() {
-                        chosen = Some(i);
-                    }
+        let mut close = false;
+        for ev in events {
+            if let Event::Key { key, pressed: true, .. } = ev {
+                match key {
+                    Key::ArrowDown => self.menu_sel = (self.menu_sel + 1) % n,
+                    Key::ArrowUp => self.menu_sel = (self.menu_sel + n - 1) % n,
+                    Key::Enter => chosen = Some(self.menu_sel),
+                    Key::Escape => close = true,
+                    _ => {}
                 }
-            });
+            }
+        }
+        let at = plus.left_bottom() + vec2(0.0, 4.0);
+        let w = 224.0;
+        let screen = ui.ctx().content_rect();
+        let at = pos2(at.x.min(screen.right() - w - 8.0), at.y);
+        let area = egui::Area::new(ui.scope_id().with("ai-menu")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(c(col::RAISED_BG))
+                .stroke(Stroke::new(1.0, c(col::BORDER)))
+                .corner_radius(crate::style::RADIUS_POPUP)
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(w - 8.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut section = "";
+                    for (i, (sec, glyph, label, detail, hint, running, _)) in items.iter().enumerate() {
+                        if *sec != section {
+                            if !section.is_empty() {
+                                ui.add_space(3.0);
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                                ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, c(col::DIVIDER)));
+                                ui.add_space(3.0);
+                            }
+                            section = sec;
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                            ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, *sec, FontId::proportional(10.0), c(col::HEADER_FG));
+                        }
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let resp = if detail.is_empty() { resp } else { resp.on_hover_text(detail.as_str()) };
+                        if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                            self.menu_sel = i;
+                        }
+                        let sel = self.menu_sel == i;
+                        if sel {
+                            ui.painter().rect_filled(r, crate::style::RADIUS_CONTROL, c(col::SELECTION_BG));
+                        }
+                        let icon_color = if *running { c(col::OK) } else if sel { c(col::TEXT) } else { c(col::DIM) };
+                        ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, *glyph, FontId::monospace(14.0), icon_color);
+                        let hint_w = if hint.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(hint.clone(), FontId::proportional(11.5), c(col::DIM)).size().x + 12.0 };
+                        let max_chars = ((r.right() - r.left() - 32.0 - hint_w) / 7.0).max(6.0) as usize;
+                        let title = if *running { format!("{label} · running") } else { label.clone() };
+                        ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, elide(&title, max_chars as f32, 1.0), FontId::proportional(13.0), c(col::TEXT));
+                        if !hint.is_empty() {
+                            ui.painter().text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, hint, FontId::proportional(11.5), c(col::DIM));
+                        }
+                        if resp.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
         });
         // A click outside closes the menu (the "+" itself toggles it).
         let outside = ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !plus.contains(p)));
-        if outside && chosen.is_none() {
+        if (outside || close) && chosen.is_none() {
             self.menu_open = false;
         }
         if let Some(i) = chosen {
             self.menu_open = false;
             let size = self.current_size();
             self.started = true;
-            match items.swap_remove(i).2 {
+            match items.swap_remove(i).6 {
                 Action::Agent(cmd, args) => self.add_agent(cmd, args, size, cell),
                 Action::Terminal => {
                     let n = self.sessions.iter().filter(|s| s.kind == Kind::Terminal).count();
@@ -909,6 +960,7 @@ impl AiPane {
 
     pub fn open_menu(&mut self) {
         self.menu_open = true;
+        self.menu_sel = 0;
         self.services = Some(ai::services_for(&self.root, &self.config.services));
     }
 }
@@ -917,6 +969,19 @@ enum Action {
     Agent(String, Vec<String>),
     Terminal,
     Service(Service),
+}
+
+/// "claude" → "Claude", "/opt/bin/codex" → "Codex".
+fn display_name(cmd: &str) -> String {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    let mut ch = base.chars();
+    ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default()
+}
+
+/// Cut text to about `width` points (monospace, `char_w` each) with an ellipsis.
+fn elide(text: &str, width: f32, char_w: f32) -> String {
+    let max = (width / char_w).floor().max(4.0) as usize;
+    if text.chars().count() <= max { text.to_string() } else { text.chars().take(max - 1).collect::<String>() + "…" }
 }
 
 fn term_key(k: Key) -> Option<TermKey> {

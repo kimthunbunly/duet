@@ -3,8 +3,8 @@
 //! status bar, toasts, editor tabs with breadcrumbs, and the empty editor.
 
 use super::git::Sidebar;
-use super::{CopaneApp, Focus, NoticeKind, review};
-use crate::style::{self, CRUMB_H, HEADER_H, RADIUS_CHIP, RAIL_W, ROW_H, c, icon};
+use super::{CopaneApp, Focus, NoticeKind};
+use crate::style::{self, CRUMB_H, HEADER_H, RADIUS_CHIP, RAIL_W, c, icon};
 use duet_core::icons::icon_for;
 use duet_core::theme::ui as col;
 use egui::{Align, Align2, Color32, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, UiBuilder, pos2, vec2};
@@ -135,7 +135,6 @@ impl CopaneApp {
         if self.git.repo.is_some() {
             items.push((Sidebar::Changes, icon::SOURCE_CONTROL, format!("Source control{}", k(self, "git.changes")), self.git.changed_count(), c(col::ACCENT)));
         }
-        items.push((Sidebar::Review, icon::SPARKLE, format!("AI changes to review{}", k(self, "ai.nextChange")), self.rv.review.len(), c(col::AI_EDIT)));
         let mut pick = None;
         for (i, (view, glyph, tip, count, badge_color)) in items.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 6.0 + i as f32 * 44.0), vec2(RAIL_W, 44.0));
@@ -183,7 +182,6 @@ impl CopaneApp {
                         self.focus = Focus::Scm;
                         self.git.refresh();
                     }
-                    Sidebar::Review => {}
                 }
             }
         }
@@ -245,66 +243,6 @@ impl CopaneApp {
                 }
                 self.scm_panel(ui);
             }
-            Sidebar::Review => {
-                let acts = [(icon::LIST, "AI turns: review and undo whole turns"), (icon::CHECK_ALL, "Accept every AI change")];
-                match self.view_header(ui, "AI changes", false, &acts) {
-                    Some(0) => self.run("ai.turns", &ctx),
-                    Some(1) => self.run("ai.acceptAll", &ctx),
-                    _ => {}
-                }
-                self.review_view(ui);
-            }
-        }
-    }
-
-    /// The files the AI changed that wait for review.
-    fn review_view(&mut self, ui: &mut egui::Ui) {
-        let files = self.rv.review.files();
-        let mut open: Option<PathBuf> = None;
-        if files.is_empty() {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(icon::SPARKLE).size(28.0).color(c(col::AI_EDIT)));
-                ui.add_space(6.0);
-                ui.label(RichText::new("Nothing to review").size(14.0));
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new("When the AI edits files, each change waits here until you accept or undo it.").size(12.0).color(c(col::DIM))).wrap());
-            });
-            return;
-        }
-        Frame::new().inner_margin(Margin::symmetric(6, 6)).show(ui, |ui| {
-            for p in &files {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                let active = self.buffers.active().is_some_and(|b| &b.path == p);
-                if active {
-                    ui.painter().rect_filled(rect, style::RADIUS_CONTROL, c(col::TAB_ACTIVE_BG));
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, style::RADIUS_CONTROL, c(col::CURRENT_LINE_BG));
-                }
-                let rel = p.strip_prefix(&self.root).unwrap_or(p);
-                let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let dir = rel.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                let mut x = rect.left() + 8.0;
-                if let Some(ic) = icon_for(&name, false, false, self.config.tree.icons) {
-                    ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, ic.glyph, FontId::monospace(14.0), c(ic.color));
-                    x += 20.0;
-                }
-                let w = ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), c(col::TEXT)).width();
-                ui.painter().text(pos2(x + w + 8.0, rect.center().y), Align2::LEFT_CENTER, &dir, FontId::proportional(11.5), c(col::DIM));
-                ui.painter().text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, review::AI_MARK, FontId::proportional(12.0), c(col::AI_EDIT));
-                if resp.clicked() {
-                    open = Some(p.clone());
-                }
-            }
-            ui.add_space(10.0);
-            let w = ui.available_width();
-            if style::primary_button(ui, "Review next change", w).clicked() {
-                self.run("ai.nextChange", &ui.ctx().clone());
-            }
-        });
-        if let Some(p) = open {
-            self.open_file(&p);
-            self.run("ai.nextChange", &ui.ctx().clone());
         }
     }
 

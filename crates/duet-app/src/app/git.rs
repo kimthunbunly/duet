@@ -44,8 +44,6 @@ pub enum Msg {
 pub enum Sidebar {
     Files,
     Changes,
-    /// The files the AI changed, waiting for review.
-    Review,
 }
 
 /// The source control panel's own state.

@@ -102,14 +102,15 @@ pub mod icon {
     pub const MAXIMIZE: &str = "\u{eb4c}";
     pub const RESTORE: &str = "\u{eb4d}";
     pub const REVEAL: &str = "\u{eb28}";
-    pub const CHECK_ALL: &str = "\u{eab3}";
-    pub const LIST: &str = "\u{eb67}";
     pub const CLOSE: &str = "\u{ea76}";
     pub const INFO: &str = "\u{ea74}";
     pub const WARNING: &str = "\u{ea6c}";
     pub const ERROR: &str = "\u{ea87}";
     pub const FOLDER: &str = "\u{ea83}";
     pub const PULSE: &str = "\u{eb31}";
+    pub const TERMINAL: &str = "\u{ea85}";
+    pub const PLAY: &str = "\u{eb2c}";
+    pub const ROBOT: &str = "\u{eb99}";
 }
 
 // ---- shared widgets ----
