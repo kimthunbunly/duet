@@ -220,14 +220,19 @@ impl CopaneApp {
         let ctx = ui.ctx().clone();
         match self.git.sidebar {
             Sidebar::Files => {
-                let acts = [(icon::COLLAPSE_ALL, "Collapse all folders"), (icon::REFRESH, "Refresh"), (icon::REVEAL, "Reveal in file manager")];
+                // As copane's tree toolbar: new items go where the selection is.
+                let acts = [(icon::NEW_FILE, "New File… (a)"), (icon::NEW_FOLDER, "New Folder… (Shift+A)"), (icon::REFRESH, "Refresh"), (icon::COLLAPSE_ALL, "Collapse All")];
                 match self.view_header(ui, "Explorer", self.focus == Focus::Tree, &acts) {
-                    Some(0) => self.tree.collapse_all(),
-                    Some(1) => {
+                    Some(i @ (0 | 1)) => {
+                        let row = self.tree.selected.clone();
+                        self.focus = Focus::Tree;
+                        self.tree_new(row, i == 1);
+                    }
+                    Some(2) => {
                         self.tree.refresh_all();
                         self.forget_file_list();
                     }
-                    Some(2) => self.run("file.revealInOS", &ctx),
+                    Some(3) => self.tree.collapse_all(),
                     _ => {}
                 }
                 self.tree_rows(ui);

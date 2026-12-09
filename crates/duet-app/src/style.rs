@@ -101,7 +101,8 @@ pub mod icon {
     pub const BLAME: &str = "\u{ea67}";
     pub const MAXIMIZE: &str = "\u{eb4c}";
     pub const RESTORE: &str = "\u{eb4d}";
-    pub const REVEAL: &str = "\u{eb28}";
+    pub const NEW_FILE: &str = "\u{ea7f}";
+    pub const NEW_FOLDER: &str = "\u{ea80}";
     pub const CLOSE: &str = "\u{ea76}";
     pub const INFO: &str = "\u{ea74}";
     pub const WARNING: &str = "\u{ea6c}";
