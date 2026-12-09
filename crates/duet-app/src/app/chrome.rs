@@ -11,25 +11,6 @@ use egui::{Align, Align2, Color32, FontId, Frame, Layout, Margin, Rect, RichText
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// A frameless chip in the chrome: optional icon, text, hover fill. Returns its response.
-fn chip(ui: &mut egui::Ui, glyph: Option<(&str, Color32)>, text: &str, color: Color32, tip: &str) -> egui::Response {
-    let font = FontId::proportional(13.0);
-    let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let icon_w = if glyph.is_some() { 20.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + icon_w + 16.0, 26.0), Sense::click());
-    let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, RADIUS_CHIP, c(col::HOVER_BG));
-    }
-    let mut x = rect.left() + 8.0;
-    if let Some((gl, gc)) = glyph {
-        ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, gl, FontId::monospace(14.0), gc);
-        x += icon_w;
-    }
-    ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, color);
-    resp
-}
-
 /// The palette's category for a command, and its title without a repeated prefix.
 pub fn command_label(id: &str, title: &'static str) -> (&'static str, &'static str) {
     for (prefix, cat) in [
@@ -102,12 +83,7 @@ impl CopaneApp {
         let used = ui
             .scope_builder(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-                let tip = format!("{}\nOpen another folder", crate::short_root(&self.root));
-                if chip(ui, Some((icon::FOLDER, c(col::ICON_FOLDER))), &format!("{name}  {}", icon::CHEVRON_DOWN), c(col::TEXT), &tip).clicked() {
-                    cmd = Some("file.openRecent");
-                }
-                ui.min_rect().right()
+                self.project_strip(ui)
             })
             .inner;
 

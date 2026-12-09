@@ -21,7 +21,7 @@ keyboard. The first port copied copane's terminal layout, where every feature hi
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●   rv ▾              [ ⌕ Search files and commands      ⌘P ]       ◧ ◨ │  title bar 40
+│ ● ● ●  [▣ rv ×] ▣ api  +   [ ⌕ Search files and commands      ⌘P ]       ◧ ◨ │  title bar 40
 ├──┬───────────────┬──────────────────────────────────┬───────────────────────┤
 │▣ │ EXPLORER   + ⟳│ main.rs ×  lib.rs ●              │ ★ AI  claude ●  zsh  +│  headers 34
 │⎇²│ ▾ src         │ rv › src › main.rs               │                       │  breadcrumb 24
@@ -40,7 +40,12 @@ keyboard. The first port copied copane's terminal layout, where every feature hi
 
 1. **Title bar (40 px)**, drawn by Duet in the window's top strip (macOS: full-size content view,
    traffic lights kept). From left to right:
-   - the project switcher (`rv ▾` → recent folders / open folder)
+   - the **project tabs**: one folder per tab, each a whole workspace (tree, tabs, agents,
+     servers, git), as copane in several terminal tabs. With one project it is a single
+     switcher (`rv ▾` → recent folders); `+` opens a folder in a new tab. A background tab
+     shows a dot when its agent finished (green) or waits for you (amber), and `●` before the
+     name when it has unsaved files. Click switches, middle-click or × closes (asking about
+     unsaved work), Ctrl+Shift+PgUp/PgDn (⌘⇧[ / ⌘⇧]) cycles.
    - The branch is shown once, in the status bar.
    - the **search pill**, centred: one obvious entry point; a click opens Go to file, typing `>`
      there gives commands

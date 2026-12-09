@@ -7,7 +7,9 @@ mod editing;
 mod git;
 mod lsp;
 mod review;
+mod projects;
 mod workspace;
+pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
 
 use crate::ai_pane::AiPane;
@@ -138,6 +140,15 @@ pub struct CopaneApp {
     /// CPU / memory in the status bar, toggled for this session; None follows the config.
     resources_override: Option<bool>,
     resources: Option<workspace::Resources>,
+    /// The window's project tabs (set by the shell each frame) and which one this is.
+    pub project_tabs: Vec<ProjectTab>,
+    pub active_project: usize,
+    /// What this project asks of the shell (switch, open, close a tab).
+    pub project_req: Option<ProjectReq>,
+    /// This project's tab was closed (after the unsaved-work question).
+    pub closed: bool,
+    /// The welcome page over the editor opens its folder in a new project tab.
+    recent_new_tab: bool,
 }
 
 impl CopaneApp {
@@ -162,6 +173,11 @@ impl CopaneApp {
             layout_seen: false,
             resources_override: None,
             resources: None,
+            project_tabs: vec![],
+            active_project: 0,
+            project_req: None,
+            closed: false,
+            recent_new_tab: false,
             buffers: BufferStore::new(&root),
             tree,
             ai_visible: !config.ai.start_hidden,
@@ -248,7 +264,7 @@ impl CopaneApp {
     // ---- commands ----
 
     fn run(&mut self, id: &str, ctx: &egui::Context) {
-        if self.lsp_intercept(id) {
+        if self.lsp_intercept(id) || self.project_command(id, ctx) {
             return;
         }
         match id {
@@ -345,10 +361,7 @@ impl CopaneApp {
                 }
                 self.open_file(&p);
             }
-            "file.openRecent" => {
-                let list = duet_core::state::load_recent().into_iter().filter(|r| r.path != self.root).collect();
-                self.recent_page = Some(crate::welcome::Welcome::new(list, self.root.clone(), false));
-            }
+            "file.openRecent" => self.open_recent_page(false),
             "file.revealInOS" => {
                 let target = if self.focus == Focus::Tree { self.tree.selected.clone() } else { self.buffers.active().map(|b| b.path.clone()) };
                 if let Some(p) = target {
@@ -1206,6 +1219,7 @@ impl CopaneApp {
             });
         });
         match act {
+            Some(crate::welcome::WelcomeAction::Open(p)) if self.recent_new_tab => self.project_req = Some(ProjectReq::Open(p)),
             Some(crate::welcome::WelcomeAction::Open(p)) => self.leave(Leave::Folder(p), ctx),
             Some(crate::welcome::WelcomeAction::Quit) => {}
             None => self.recent_page = Some(page),

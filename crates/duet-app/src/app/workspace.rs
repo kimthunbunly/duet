@@ -20,6 +20,8 @@ pub enum Leave {
     Quit,
     Restart,
     Folder(PathBuf),
+    /// Close this project's tab.
+    CloseProject,
 }
 
 impl CopaneApp {
@@ -36,6 +38,7 @@ impl CopaneApp {
             Leave::Quit => "quit".to_string(),
             Leave::Restart => "restart".to_string(),
             Leave::Folder(p) => format!("open {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            Leave::CloseProject => format!("close {}", self.tab().name),
         };
         self.modal = Some(Modal::Confirm {
             title: "Unsaved changes".into(),
@@ -54,14 +57,19 @@ impl CopaneApp {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Leave::CloseProject => self.closed = true,
             Leave::Folder(dir) => {
-                if dir != self.root {
+                // Open in another tab already: go there.
+                if let Some(i) = self.project_tabs.iter().position(|t| t.root == dir && t.root != self.root) {
+                    self.project_req = Some(super::ProjectReq::Switch(i));
+                } else if dir != self.root {
                     self.switch_root(dir, ctx);
                 }
             }
             Leave::Restart => {
                 let active = self.buffers.active().map(|b| b.path.clone());
-                let st = RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: None };
+                let projects = self.project_tabs.iter().map(|t| t.root.clone()).filter(|r| *r != self.root).collect();
+                let st = RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: None, projects };
                 let file = state::restore_file_for(std::process::id());
                 let started = state::write_restore(&file, &st).and_then(|()| {
                     let exe = std::env::current_exe()?;

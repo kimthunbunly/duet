@@ -28,6 +28,13 @@ impl Layer {
 }
 
 const GLOBAL: &[(&str, &str)] = &[
+    ("ctrl+shift+pagedown", "project.next"),
+    ("ctrl+shift+pageup", "project.prev"),
+    ("ctrl+shift+]", "project.next"),
+    ("ctrl+shift+[", "project.prev"),
+    ("ctrl+shift+}", "project.next"),
+    ("ctrl+shift+{", "project.prev"),
+    ("ctrl+alt+shift+o", "project.open"),
     ("ctrl+q", "app.quit"),
     ("ctrl+s", "file.save"),
     ("ctrl+p", "file.picker"),
@@ -152,6 +159,13 @@ const EDITOR: &[(&str, &str)] = &[
 
 /// While the AI terminal has focus only these reach the app; everything else goes to the CLI.
 const AI: &[(&str, &str)] = &[
+    ("ctrl+shift+pagedown", "project.next"),
+    ("ctrl+shift+pageup", "project.prev"),
+    ("ctrl+shift+]", "project.next"),
+    ("ctrl+shift+[", "project.prev"),
+    ("ctrl+shift+}", "project.next"),
+    ("ctrl+shift+{", "project.prev"),
+    ("ctrl+alt+shift+o", "project.open"),
     ("ctrl+q", "app.quit"),
     ("ctrl+e", "focus.editor"),
     ("ctrl+p", "file.picker"),

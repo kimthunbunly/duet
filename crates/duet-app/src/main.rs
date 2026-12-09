@@ -46,37 +46,111 @@ fn resolve_args() -> Result<Option<(PathBuf, Option<PathBuf>)>, String> {
     Ok(Some((root, Some(file))))
 }
 
-/// The welcome page until a folder is chosen, then the editor.
-enum Shell {
-    Welcome(welcome::Welcome),
-    App(Box<app::CopaneApp>),
+/// The window: its project tabs (each a whole workspace), or the welcome page until a folder is
+/// chosen. Projects in the background keep running.
+struct Shell {
+    projects: Vec<app::CopaneApp>,
+    active: usize,
+    /// Shown when no project is open (at startup, or after the last tab closed).
+    welcome: Option<welcome::Welcome>,
+}
+
+impl Shell {
+    fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
+        if let Some(i) = self.projects.iter().position(|p| p.root() == root) {
+            self.switch(i);
+            return;
+        }
+        self.projects.push(app::CopaneApp::new(ctx, root, None, None));
+        self.switch(self.projects.len() - 1);
+    }
+
+    fn switch(&mut self, i: usize) {
+        if i < self.projects.len() {
+            self.active = i;
+            self.projects[i].activated();
+        }
+    }
 }
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        match self {
-            Shell::App(app) => {
-                // An internal error must not take unsaved work down with it: back it up, say so,
-                // and carry on (copane's recovery.ts).
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::App::ui(&mut **app, ui, frame)));
-                if let Err(e) = r {
-                    let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
-                    let n = app.save_recovery();
-                    app.internal_error(&what, n);
+        let ctx = ui.ctx().clone();
+        if self.projects.is_empty() {
+            let page = self.welcome.get_or_insert_with(|| welcome::Welcome::new(duet_core::state::load_recent(), dirs::home_dir().unwrap_or_default(), false));
+            let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), true)).inner;
+            match act {
+                Some(welcome::WelcomeAction::Open(root)) => {
+                    self.welcome = None;
+                    self.open(&ctx, root);
                 }
+                Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                None => {}
             }
-            Shell::Welcome(page) => {
-                let ctx = ui.ctx().clone();
-                let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), true)).inner;
-                match act {
-                    Some(welcome::WelcomeAction::Open(root)) => {
-                        let _ = std::env::set_current_dir(&root);
-                        *self = Shell::App(Box::new(app::CopaneApp::new(&ctx, root, None, None)));
+            return;
+        }
+
+        // Closing the window: each project with unsaved work asks in turn.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.projects[self.active].blocks_close() {
+            if let Some(i) = self.projects.iter().position(|p| p.blocks_close()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.switch(i);
+                self.projects[i].leave_quit(&ctx);
+            } else {
+                for (i, p) in self.projects.iter_mut().enumerate() {
+                    if i != self.active {
+                        p.shutdown();
                     }
-                    Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    None => {}
                 }
             }
+        }
+
+        // The ones behind keep running; their alerts show in front.
+        let tabs: Vec<app::ProjectTab> = self.projects.iter().map(|p| p.tab()).collect();
+        let mut notices = vec![];
+        for (i, p) in self.projects.iter_mut().enumerate() {
+            if i != self.active
+                && let Some(n) = p.background_tick(&ctx)
+            {
+                notices.push(n);
+            }
+        }
+        let active = self.active;
+        let app = &mut self.projects[active];
+        app.project_tabs = tabs;
+        app.active_project = active;
+        for (msg, warn) in notices {
+            app.notify_from_shell(msg, warn);
+        }
+        // An internal error must not take unsaved work down with it: back it up, say so,
+        // and carry on (copane's recovery.ts).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::App::ui(&mut *app, ui, frame)));
+        if let Err(e) = r {
+            let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
+            let n = app.save_recovery();
+            app.internal_error(&what, n);
+        }
+
+        // What the project asked for.
+        if app.closed {
+            let mut gone = self.projects.remove(active);
+            gone.shutdown();
+            if self.projects.is_empty() {
+                self.welcome = None;
+            } else {
+                self.switch(active.min(self.projects.len() - 1));
+            }
+            ctx.request_repaint();
+            return;
+        }
+        match self.projects[active].project_req.take() {
+            Some(app::ProjectReq::Switch(i)) => self.switch(i),
+            Some(app::ProjectReq::Open(root)) => self.open(&ctx, root),
+            Some(app::ProjectReq::Close(i)) if i < self.projects.len() => {
+                self.switch(i);
+                self.projects[i].request_close(&ctx);
+            }
+            _ => {}
         }
     }
 }
@@ -117,11 +191,18 @@ fn main() -> eframe::Result {
             Ok(Box::new(match start {
                 Ok((root, open)) => {
                     let restored = restored.filter(|r| r.root.as_ref() == Some(&root));
-                    Shell::App(Box::new(app::CopaneApp::new(&cc.egui_ctx, root, open, restored)))
+                    let others = restored.as_ref().map(|r| r.projects.clone()).unwrap_or_default();
+                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None };
+                    // A restart brings the other project tabs back too.
+                    for r in others.into_iter().filter(|r| r.is_dir()) {
+                        shell.open(&cc.egui_ctx, r);
+                    }
+                    shell.switch(0);
+                    shell
                 }
                 Err(()) => {
                     style::install(&cc.egui_ctx);
-                    Shell::Welcome(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true))
+                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)) }
                 }
             }))
         }),

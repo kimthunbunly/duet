@@ -137,6 +137,9 @@ undo of a single change from the turns dialog (the peek does that per file).
   keyboard shortcuts dialog; resource use in the status bar (click for the breakdown);
   `duet-core::project_search` (search / replace engine, UI to come); `duet-core::state`;
   packaging scripts and CI / release workflows (`docs/PACKAGING.md`).
+- Project tabs (user request, 2026-12-09): several folders in one window, each a full
+  workspace that keeps running in the background (agent alerts, turn ends, file changes, git);
+  restart brings every tab back; closing the window asks each project with unsaved work.
 - To do: search panel UI, Markdown preview, image tabs, auto-update; AI tabs in the restart
   state; a perf test (`perf_*`) for CI.
 

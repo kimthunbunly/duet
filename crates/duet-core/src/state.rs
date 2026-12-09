@@ -232,6 +232,9 @@ pub struct RestoreState {
     /// The AI pane's tabs (opaque to this module).
     #[serde(default)]
     pub ai: Option<serde_json::Value>,
+    /// The window's other project tabs.
+    #[serde(default)]
+    pub projects: Vec<PathBuf>,
 }
 
 /// The environment variable a restarted Duet finds its restore file in.

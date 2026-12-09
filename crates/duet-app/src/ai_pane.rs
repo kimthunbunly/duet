@@ -287,6 +287,26 @@ impl AiPane {
         self.sessions.clear();
     }
 
+    /// This project's tab is in the background: alerts, turn ends and errors still happen.
+    pub fn tick_hidden(&mut self, window_focused: bool) -> PaneOutput {
+        let mut out = PaneOutput::default();
+        self.background(false, window_focused, &mut out);
+        out
+    }
+
+    /// The strongest call for attention among the tabs: waiting beats finished.
+    pub fn attention(&self) -> Option<StretchEnd> {
+        let mut best = None;
+        for s in &self.sessions {
+            match s.attention {
+                Some(StretchEnd::Waiting) => return Some(StretchEnd::Waiting),
+                Some(e) => best = Some(e),
+                None => {}
+            }
+        }
+        best
+    }
+
     // ---- background: alerts and errors (every frame, for every tab) ----
 
     fn background(&mut self, focused: bool, window_focused: bool, out: &mut PaneOutput) {
