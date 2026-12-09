@@ -1178,7 +1178,6 @@ impl CopaneApp {
 
     /// Code actions at the cursor. Returns whether to close.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn actions_ui(&mut self, ui: &mut egui::Ui, path: &Path, actions: &[CodeAction], ask_ai: Option<u32>, selected: &mut usize, up: bool, down: bool, enter: bool) -> bool {
         ui.horizontal(|ui| {
             ui.label(RichText::new("\u{ea61}").monospace().color(c(col::WARN)));
