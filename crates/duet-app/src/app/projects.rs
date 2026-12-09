@@ -75,6 +75,7 @@ impl CopaneApp {
         self.review_tick(ctx);
         self.git_tick();
         self.lsp_tick();
+        self.format_tick();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let out = self.ai.tick_hidden(focused);
         if out.turn_end {

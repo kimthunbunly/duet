@@ -11,6 +11,7 @@ mod projects;
 mod tree_ops;
 mod preview;
 mod nav;
+mod formatting;
 mod workspace;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
@@ -141,6 +142,9 @@ pub struct CopaneApp {
     pv: preview::Previews,
     /// Back / forward through jumps.
     nav: duet_core::nav::NavHistory,
+    /// Format Document / format on save in progress.
+    fmt_job: Option<formatting::FormatJob>,
+    ctx: egui::Context,
     git: git::GitState,
     /// Commands run from the palette, most recent first.
     recent_cmds: Vec<&'static str>,
@@ -183,6 +187,8 @@ impl CopaneApp {
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
             nav: duet_core::nav::NavHistory::new(),
+            fmt_job: None,
+            ctx: ctx.clone(),
             git: git::GitState::new(&root, ctx),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&root, &config, ctx),
@@ -536,7 +542,7 @@ impl CopaneApp {
     fn save_active(&mut self) {
         let Some(id) = self.buffers.active_id() else { return };
         // Format on save: the save follows the server's edits.
-        if self.config.editor.format_on_save && self.request_format(true, true) {
+        if self.config.editor.format_on_save && self.start_format(true, true) {
             return;
         }
         // Our own write: the watcher's event finds the same hash and does nothing.
@@ -1419,6 +1425,7 @@ impl eframe::App for CopaneApp {
         self.syntax_tick();
         self.git_tick();
         self.lsp_tick();
+        self.format_tick();
         if ctx.input(|i| i.viewport().close_requested()) && (self.allow_close || !self.buffers.has_dirty()) {
             let root = self.root.clone();
             self.rv.save_now(&root);

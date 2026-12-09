@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 
-enum Pending {
+pub(super) enum Pending {
     Completion { buf: BufferId },
     Hover { buf: BufferId, pos: usize, anchor: Pos2, mouse: bool },
     Signature { buf: BufferId },
@@ -31,7 +31,8 @@ enum Pending {
     Rename,
     Actions { path: PathBuf, organize: bool },
     Resolve { path: PathBuf },
-    Format { buf: BufferId, version: u64, save: bool },
+    /// A step of the format chain (`fmt_job`).
+    Format,
     Symbols,
     WsSymbols,
     Exec,
@@ -74,7 +75,7 @@ pub struct LocRow {
 pub struct LspState {
     pub mgr: LspManager,
     synced: HashMap<BufferId, (PathBuf, u64)>,
-    pending: HashMap<RequestId, Pending>,
+    pub(super) pending: HashMap<RequestId, Pending>,
     pub completion: Option<Completion>,
     pub popup: Option<Popup>,
     pub signature: Option<(BufferId, SignatureInfo)>,
@@ -224,7 +225,7 @@ impl CopaneApp {
     // ---- per frame ----
 
     /// Send open / changed / closed buffers to the servers.
-    fn lsp_sync(&mut self) {
+    pub(super) fn lsp_sync(&mut self) {
         let l = &mut self.lsp;
         for b in self.buffers.list().iter().filter(|b| b.kind == duet_core::buffers::BufKind::Text) {
             match l.synced.get(&b.id) {
@@ -292,7 +293,8 @@ impl CopaneApp {
             Err(e) => {
                 match p {
                     Pending::Completion { .. } | Pending::Hover { .. } | Pending::Signature { .. } | Pending::WsSymbols => {}
-                    Pending::Format { buf, save: true, .. } => self.save_after_format(buf),
+                    // A server that can't format: the chain goes on.
+                    Pending::Format => self.format_lsp_result(None),
                     _ => self.notify(e, NoticeKind::Warn),
                 }
                 return;
@@ -362,16 +364,7 @@ impl CopaneApp {
                 }
             }
             (Pending::Resolve { path }, LspResponse::ResolvedCodeAction(a)) => self.perform_code_action(&path, a),
-            (Pending::Format { buf, version, save }, LspResponse::Formatting(edits)) => {
-                if let Some(b) = self.buffers.by_id_mut(buf)
-                    && b.text.version == version
-                {
-                    apply_to_buffer(b, &edits);
-                }
-                if save {
-                    self.save_after_format(buf);
-                }
-            }
+            (Pending::Format, LspResponse::Formatting(edits)) => self.format_lsp_result(Some(edits)),
             (Pending::Symbols, LspResponse::DocumentSymbols(list)) => {
                 if list.is_empty() {
                     self.notify("No symbols in this file", NoticeKind::Info);
@@ -402,10 +395,6 @@ impl CopaneApp {
             hint = if hint.is_empty() { rel } else { format!("{hint} · {rel}") };
         }
         LocRow { label: s.name.clone(), hint, sev: 0, glyph: kind_glyph(s.kind, true), path: s.path.clone(), at: s.at }
-    }
-
-    fn save_after_format(&mut self, buf: BufferId) {
-        self.save_asking(buf);
     }
 
     /// Edits for several files: open ones change in place, others open first. Returns how many
@@ -587,7 +576,7 @@ impl CopaneApp {
                 }
             }
             "lsp.format" => {
-                self.request_format(false, false);
+                self.start_format(false, false);
             }
             "lsp.problems" => self.open_problems(),
             "lsp.nextProblem" => self.next_problem(),
@@ -611,18 +600,6 @@ impl CopaneApp {
 
     /// Format the active file; with `save`, save once the edits are in (or right away when no
     /// server formats this file). Returns whether a request went out.
-    pub(super) fn request_format(&mut self, save: bool, quiet: bool) -> bool {
-        let Some((buf, path, _, _)) = self.lsp_target(quiet) else { return false };
-        let (version, tabs) = self.buffers.active().map(|b| (b.text.version, b.text.text().lines().any(|l| l.starts_with('\t')))).unwrap_or_default();
-        match self.lsp.mgr.formatting(&path, crate::editor_view::TAB as u32, !tabs) {
-            Some(rid) => {
-                self.lsp.pending.insert(rid, Pending::Format { buf, version, save });
-                true
-            }
-            None => false,
-        }
-    }
-
     fn problem_rows(&self) -> Vec<LocRow> {
         let mut all: Vec<(PathBuf, Diagnostic)> = self.lsp.mgr.all_diagnostics();
         all.sort_by(|a, b| sev_num(a.1.severity).cmp(&sev_num(b.1.severity)).then(a.0.cmp(&b.0)).then(a.1.range.start.cmp(&b.1.range.start)));
