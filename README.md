@@ -174,3 +174,7 @@ The code is a Cargo workspace:
 
 Issues and pull requests are welcome. Please run the tests and clippy before sending a change,
 and describe how to see it working.
+
+## License
+
+[MIT](LICENSE)
