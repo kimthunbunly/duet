@@ -367,8 +367,7 @@ impl CopaneApp {
             (Pending::Format, LspResponse::Formatting(edits)) => self.format_lsp_result(Some(edits)),
             (Pending::Symbols, LspResponse::DocumentSymbols(list)) => {
                 if list.is_empty() {
-                    self.notify("No symbols in this file", NoticeKind::Info);
-                    return;
+                    return self.scanned_symbols();
                 }
                 let rows = list.iter().map(|s| self.symbol_row(s, false)).collect();
                 self.modal = Some(Modal::Locations { title: "Go to symbol in file".into(), query: String::new(), selected: 0, rows });
@@ -581,10 +580,15 @@ impl CopaneApp {
             "lsp.problems" => self.open_problems(),
             "lsp.nextProblem" => self.next_problem(),
             "file.symbolInFile" => {
-                if let Some((_, path, _, _)) = self.lsp_target(false)
+                // The language server's symbols, else a pattern scan (as copane).
+                let served = self.buffers.active().is_some_and(|b| self.lsp.mgr.has_server(&b.path));
+                if served
+                    && let Some((_, path, _, _)) = self.lsp_target(true)
                     && let Some(rid) = self.lsp.mgr.document_symbols(&path)
                 {
                     self.lsp.pending.insert(rid, Pending::Symbols);
+                } else {
+                    self.scanned_symbols();
                 }
             }
             "file.symbolInProject" => {
@@ -600,6 +604,26 @@ impl CopaneApp {
 
     /// Format the active file; with `save`, save once the edits are in (or right away when no
     /// server formats this file). Returns whether a request went out.
+    /// Go to symbol without a language server (or when it found none): copane's pattern scan of
+    /// declarations, methods and test blocks.
+    fn scanned_symbols(&mut self) {
+        let Some(b) = self.buffers.active().filter(|b| b.kind == duet_core::buffers::BufKind::Text) else { return };
+        let syms = duet_core::symbols::scan_symbols(&b.path, &b.text.text());
+        if syms.is_empty() {
+            return self.notify("No symbols in this file", NoticeKind::Info);
+        }
+        let rows = syms
+            .into_iter()
+            .map(|s| {
+                // LSP positions count UTF-16 units.
+                let character = b.text.line(s.line).chars().take(s.column).map(char::len_utf16).sum::<usize>() as u32;
+                let hint = duet_core::symbols::kind_tag(s.kind).unwrap_or("").to_string();
+                LocRow { label: s.name, hint, sev: 0, glyph: kind_glyph(s.kind, true), path: s.path, at: Position { line: s.line as u32, character } }
+            })
+            .collect();
+        self.modal = Some(Modal::Locations { title: "Go to symbol in file".into(), query: String::new(), selected: 0, rows });
+    }
+
     fn problem_rows(&self) -> Vec<LocRow> {
         let mut all: Vec<(PathBuf, Diagnostic)> = self.lsp.mgr.all_diagnostics();
         all.sort_by(|a, b| sev_num(a.1.severity).cmp(&sev_num(b.1.severity)).then(a.0.cmp(&b.0)).then(a.1.range.start.cmp(&b.1.range.start)));
