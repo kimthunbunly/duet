@@ -49,6 +49,24 @@ pub struct Diag {
     pub severity: u8,
 }
 
+/// This frame's wheel movement, unsmoothed, in points.
+fn raw_wheel(ui: &egui::Ui, line_h: f32, page_h: f32) -> egui::Vec2 {
+    ui.input(|i| {
+        i.raw.events.iter().fold(egui::Vec2::ZERO, |acc, e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
+                let d = match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => *delta * line_h * 3.0,
+                    egui::MouseWheelUnit::Page => *delta * page_h,
+                };
+                // Shift+wheel scrolls sideways.
+                acc + if modifiers.shift && d.x == 0.0 { egui::vec2(d.y, 0.0) } else { d }
+            }
+            _ => acc,
+        })
+    })
+}
+
 /// Whole lines `a` to `b` (either order) selected, the caret at the `b` end, as VS Code's gutter.
 fn select_lines(t: &mut duet_core::text::TextBuffer, a: usize, b: usize) {
     let last = t.len_lines().saturating_sub(1);
@@ -376,6 +394,10 @@ impl EditorView<'_> {
                 buf.scroll.1 -= m.line_h;
             }
         }
+        // editor.copyOnSelect: a mouse selection is copied when the button comes up.
+        if self.cfg.copy_on_select && (resp.drag_stopped() || resp.double_clicked() || (g_press && !down)) && buf.text.selections.iter().any(|s| !s.is_empty()) {
+            out.copy = Some(copy_text(&buf.text));
+        }
         let gutter_gesture = g_press;
         if !down {
             g_press = false;
@@ -447,7 +469,8 @@ impl EditorView<'_> {
             } else {
                 egui::CursorIcon::Default
             });
-            let d = ui.input(|i| i.smooth_scroll_delta);
+            // editor.smoothScrolling off: the wheel moves whole steps at once.
+            let d = if self.cfg.smooth_scrolling { ui.input(|i| i.smooth_scroll_delta) } else { raw_wheel(ui, m.line_h, rect.height()) };
             buf.scroll.1 -= d.y;
             if !self.wrap {
                 buf.scroll.0 -= d.x;

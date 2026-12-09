@@ -723,9 +723,16 @@ impl CopaneApp {
             (h >= 2).then(|| b.text.char_at(h - 2)).flatten()
         });
         match ch {
-            '(' | ',' => self.request_signature(),
+            '(' | ',' if self.config.editor.parameter_hints => self.request_signature(),
             ')' => self.lsp.signature = None,
             _ => {}
+        }
+        // editor.autocomplete off: the list opens only on Ctrl+Space.
+        if !self.config.editor.autocomplete {
+            if !(ch.is_alphanumeric() || ch == '_') {
+                self.lsp.completion = None;
+            }
+            return;
         }
         let word = ch.is_alphanumeric() || ch == '_';
         let trigger = ch == '.' || (ch == ':' && prev == Some(':')) || (ch == '>' && prev == Some('-'));
