@@ -296,9 +296,37 @@ pub struct ViewState {
     gutter_press: bool,
     /// Dragging in the gutter selects whole lines from this one.
     gutter_anchor: Option<usize>,
+    /// (text version, visual columns of its widest line): how far the view scrolls sideways.
+    widest: Option<(u64, usize)>,
 }
 
 impl ViewState {
+    fn widest(&mut self, t: &TextBuffer) -> usize {
+        if let Some((v, w)) = self.widest
+            && v == t.version
+        {
+            return w;
+        }
+        let mut best = 0;
+        for line in t.rope().lines() {
+            // A line can't be wider than TAB columns per char: skip those that can't win.
+            if line.len_chars() * TAB <= best {
+                continue;
+            }
+            let mut v = 0;
+            for ch in line.chars() {
+                match ch {
+                    '\t' => v = (v / TAB + 1) * TAB,
+                    '\n' | '\r' => {}
+                    _ => v += 1,
+                }
+            }
+            best = best.max(v);
+        }
+        self.widest = Some((t.version, best));
+        best
+    }
+
     fn layout(&mut self, t: &TextBuffer, cols: usize) -> &Layout {
         if self.layout.version != t.version || self.layout.cols != cols || (cols == 0 && !self.layout.rows.is_empty()) {
             self.layout = Layout::build(t, cols);
@@ -349,6 +377,29 @@ impl EditorView<'_> {
 
         // Mouse: click places the caret, drag selects, double-click selects a word,
         // Shift extends, Alt / Cmd-click adds a caret.
+        // Horizontal scrollbar along the bottom, when lines are wider than the view (no wrap).
+        let content_w = if self.wrap { 0.0 } else { view.widest(&buf.text) as f32 * m.char_w + m.char_w * 2.0 };
+        let max_x = (content_w - text_rect.width()).max(0.0);
+        let hbar = (max_x > 0.0).then(|| {
+            let track = Rect::from_min_max(pos2(text_left, rect.bottom() - 10.0), pos2(rect.right() - 10.0, rect.bottom()));
+            let thumb_w = (track.width() * text_rect.width() / content_w).max(20.0).min(track.width());
+            let travel = (track.width() - thumb_w).max(1.0);
+            let r = ui.interact(track, resp.id.with("hbar"), Sense::click_and_drag());
+            let thumb_x = track.left() + buf.scroll.0.clamp(0.0, max_x) / max_x * travel;
+            if (r.clicked() || r.drag_started())
+                && let Some(p) = r.interact_pointer_pos()
+                && !(thumb_x..=thumb_x + thumb_w).contains(&p.x)
+            {
+                // A press beside the thumb jumps there.
+                buf.scroll.0 = ((p.x - track.left() - thumb_w / 2.0) / travel).clamp(0.0, 1.0) * max_x;
+            } else if r.dragged() {
+                buf.scroll.0 += r.drag_delta().x * max_x / travel;
+            }
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+            (track, thumb_w, travel, r.hovered() || r.dragged())
+        });
         let hl = view.highlights.clone();
         let (mut g_press, mut g_anchor) = (view.gutter_press, view.gutter_anchor);
         let layout = view.layout(&buf.text, cols);
@@ -455,6 +506,13 @@ impl EditorView<'_> {
             } else if p.y < rect.top() {
                 buf.scroll.1 -= m.line_h;
             }
+            if !self.wrap {
+                if p.x > text_rect.right() - m.char_w {
+                    buf.scroll.0 += m.char_w * 2.0;
+                } else if p.x < text_left + m.char_w {
+                    buf.scroll.0 -= m.char_w * 2.0;
+                }
+            }
         }
         if resp.hovered() {
             let hp = ui.input(|i| i.pointer.hover_pos());
@@ -506,7 +564,7 @@ impl EditorView<'_> {
             }
         }
         buf.scroll.1 = buf.scroll.1.clamp(0.0, max_y);
-        buf.scroll.0 = buf.scroll.0.max(0.0);
+        buf.scroll.0 = buf.scroll.0.clamp(0.0, max_x);
 
         // ---- paint ----
         let t = &buf.text;
@@ -774,6 +832,11 @@ impl EditorView<'_> {
             let tt = buf.scroll.1 / (total - rect.height()).max(1.0);
             let y = rect.top() + tt * (rect.height() - h);
             painter.rect_filled(Rect::from_min_size(pos2(rect.right() - 8.0, y), vec2(6.0, h)), 3.0, c(col::SCROLL_THUMB));
+        }
+        if let Some((track, thumb_w, travel, hot)) = hbar {
+            let x = track.left() + buf.scroll.0 / max_x * travel;
+            let h = if hot { 8.0 } else { 6.0 };
+            painter.rect_filled(Rect::from_min_size(pos2(x, track.bottom() - h - 2.0), vec2(thumb_w, h)), 3.0, c(col::SCROLL_THUMB));
         }
         if let Some(f) = &find {
             let n = t.len_lines().max(1) as f32;
