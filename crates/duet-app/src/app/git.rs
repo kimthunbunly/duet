@@ -29,8 +29,9 @@ type RepoStatus = (PathBuf, Option<(Option<BranchInfo>, Vec<StatusEntry>)>);
 pub enum Msg {
     /// The status of every repository.
     Status(Vec<RepoStatus>),
-    /// The repositories found in the project's folders (git.scanDepth).
-    Repos(Vec<PathBuf>),
+    /// The project's own repository, when it had none before (`git init` since opening), and
+    /// the repositories found in the project's folders (git.scanDepth).
+    Repos(Option<GitRepo>, Vec<PathBuf>),
     Base(PathBuf, Option<String>),
     Blame(PathBuf, u64, Blame),
     Diff { path: PathBuf, staged: bool, text: String },
@@ -155,15 +156,18 @@ impl GitState {
         g
     }
 
-    /// Look for repositories in the project's folders (at most every 5 s).
+    /// Look for repositories in the project's folders (at most every 5 s), and for the project's
+    /// own one while it has none.
     fn rescan(&mut self) {
-        if self.scan.0 == 0 || self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+        let find_main = self.main.is_none();
+        if (self.scan.0 == 0 && !find_main) || self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
         self.last_scan = Some(Instant::now());
         let (root, (depth, sub), tx, ctx) = (self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Repos(duet_core::git::scan_repos(&root, depth, sub)));
+            let main = if find_main { GitRepo::discover(&root) } else { None };
+            let _ = tx.send(Msg::Repos(main, duet_core::git::scan_repos(&root, depth, sub)));
             ctx.request_repaint();
         });
     }
@@ -286,7 +290,8 @@ impl CopaneApp {
     pub(super) fn git_tick(&mut self) {
         let g = &mut self.git;
         if g.repo.is_none() {
-            // Repositories in the project's folders may still turn up.
+            // Repositories may still turn up: `git init` in the project, or in one of its folders.
+            g.rescan();
             let msgs: Vec<Msg> = g.rx.try_iter().collect();
             for m in msgs {
                 self.git_msg(m);
@@ -360,7 +365,10 @@ impl CopaneApp {
     fn git_msg(&mut self, m: Msg) {
         let g = &mut self.git;
         match m {
-            Msg::Repos(found) => {
+            Msg::Repos(main, found) => {
+                if self.git.main.is_none() {
+                    self.git.main = main;
+                }
                 let mut tops: Vec<PathBuf> = self.git.repos.iter().map(|r| r.top.clone()).collect();
                 let mut repos: Vec<GitRepo> = self.git.main.iter().cloned().collect();
                 for top in found {
