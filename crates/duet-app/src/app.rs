@@ -284,6 +284,7 @@ impl CopaneApp {
         match self.buffers.open(path) {
             Ok(_) => {
                 self.focus = Focus::Editor;
+                self.git.panel.show_diff = false;
                 let abs = self.buffers.active().map(|b| b.path.clone());
                 if let Some(abs) = abs {
                     self.tree.reveal(&abs);
@@ -1042,6 +1043,11 @@ impl CopaneApp {
     }
 
     fn editor_area(&mut self, ui: &mut egui::Ui, events: &[Event]) {
+        // Source Control shows the selected file's diff here, in place of the editor.
+        if self.scm_diff_shown() {
+            self.scm_diff_view(ui);
+            return;
+        }
         if self.buffers.list().is_empty() {
             self.welcome(ui);
             return;
@@ -1645,7 +1651,8 @@ impl eframe::App for CopaneApp {
         let show_ai = self.ai_visible && self.maximized != Some(Focus::Editor);
         // editor.startHidden (as copane): no editor while no file is open; the AI pane takes its
         // room and the editor shows when a file opens.
-        let empty_hidden = show_ai && self.config.editor.start_hidden && self.buffers.list().is_empty();
+        // A Source Control diff is content too: it shows there.
+        let empty_hidden = show_ai && self.config.editor.start_hidden && self.buffers.list().is_empty() && !self.scm_diff_shown();
         let show_editor = self.maximized != Some(Focus::Ai) && !empty_hidden;
         if empty_hidden && self.focus == Focus::Editor && self.modal.is_none() {
             // The hidden editor can't hold the keyboard: the AI takes it.

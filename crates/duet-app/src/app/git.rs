@@ -70,6 +70,8 @@ pub struct Panel {
     pub focus_message: bool,
     /// The keyboard is in the file list (not the message box) while the panel has focus.
     pub list_focus: bool,
+    /// The selected file's diff fills the content area (copane's diff pane) in place of the editor.
+    pub show_diff: bool,
 }
 
 pub struct GitState {
@@ -1075,6 +1077,7 @@ impl CopaneApp {
     fn panel_select(&mut self, path: PathBuf, staged: bool, untracked: bool) {
         self.git.panel.selected = Some((path.clone(), staged));
         self.git.panel.diff = None;
+        self.git.panel.show_diff = true;
         self.git.bg(move |r| Msg::Diff { text: r.diff(&path, staged, untracked), path, staged });
     }
 
@@ -1316,7 +1319,10 @@ impl CopaneApp {
                 self.run("git.history", &ctx);
             }
             (Key::N, shift) => self.cycle_repo(if shift { -1 } else { 1 }),
-            (Key::Escape, false) => self.focus = Focus::Editor,
+            (Key::Escape, false) => {
+                self.git.panel.show_diff = false;
+                self.focus = Focus::Editor;
+            }
             _ => {}
         }
     }
@@ -1411,8 +1417,7 @@ impl CopaneApp {
                 ("Staged changes", entries.iter().filter(|e| e.staged).collect(), true),
                 ("Changes", entries.iter().filter(|e| e.unstaged).collect(), false),
             ];
-            let list_h = (ui.available_height() * 0.45).max(120.0);
-            egui::ScrollArea::vertical().id_salt("scm-files").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("scm-files").auto_shrink([false, false]).show(ui, |ui| {
                 if entries.is_empty() {
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
@@ -1516,62 +1521,99 @@ impl CopaneApp {
                     }
                 }
             });
-            // The selected file's diff, by hunk.
-            if let Some((path, staged, text)) = self.git.panel.diff.clone() {
-                ui.separator();
-                let rel = path.strip_prefix(&repo_top).unwrap_or(&path).to_string_lossy().into_owned();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{rel} ({})", if staged { "staged" } else { "unstaged" })).size(12.5).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Open").clicked() {
-                            let p = path.clone();
-                            action = Some(Box::new(move |a: &mut Self| a.open_file(&p)));
+        });
+        if let Some(f) = action {
+            f(self);
+        }
+    }
+
+    /// The Source Control view is showing a file's diff in the content area.
+    pub(super) fn scm_diff_shown(&self) -> bool {
+        self.git.panel.show_diff && self.git.panel.selected.is_some() && self.git.repo.is_some() && self.tree_visible && self.maximized.is_none() && self.git.sidebar == Sidebar::Changes
+    }
+
+    /// The selected file's diff, by hunk, in the content area: stage, unstage or discard each one.
+    pub(super) fn scm_diff_view(&mut self, ui: &mut egui::Ui) {
+        let Some(repo_top) = self.git.repo.as_ref().map(|r| r.top.clone()) else { return };
+        let Some((path, staged)) = self.git.panel.selected.clone() else { return };
+        let mut action: Action = None;
+        let rel = path.strip_prefix(&repo_top).unwrap_or(&path).to_string_lossy().into_owned();
+        let still_changed = self.scm_rows().iter().any(|r| r.0 == path && r.1 == staged);
+        // Header, the height of the tab strip.
+        let strip = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), style::HEADER_H));
+        ui.painter().rect_filled(strip, 0.0, c(col::PANEL_BG));
+        ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0, c(col::DIVIDER)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(strip.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            let name = Path::new(&rel).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir = Path::new(&rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.label(RichText::new(name).size(13.0).color(c(col::TEXT)).strong());
+            if !dir.is_empty() {
+                ui.label(RichText::new(dir).size(11.5).color(c(col::DIM)));
+            }
+            ui.label(RichText::new(if staged { "staged" } else { "changes" }).size(11.5).color(c(if staged { col::OK } else { col::DIM })));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if style::icon_button(ui, style::icon::CLOSE, "Close the diff (Esc in the file list)", false).clicked() {
+                    action = Some(Box::new(|a: &mut Self| a.git.panel.show_diff = false));
+                }
+                if ui.small_button("Open File").on_hover_text("Open the file in the editor (Enter in the file list)").clicked() {
+                    let p = path.clone();
+                    action = Some(Box::new(move |a: &mut Self| a.open_file(&p)));
+                }
+                if let Some((a, d)) = self.git.numstat.get(&(path.clone(), staged)) {
+                    ui.label(RichText::new(format!("+{a} −{d}")).monospace().size(11.0).color(c(col::DIM)));
+                }
+            });
+        });
+        ui.allocate_exact_size(vec2(strip.width(), style::HEADER_H), Sense::hover());
+        let text = self.git.panel.diff.as_ref().filter(|(p, st, _)| *p == path && *st == staged).map(|(_, _, t)| t.clone());
+        Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            let Some(text) = text else {
+                ui.label(RichText::new("Loading…").color(c(col::DIM)));
+                return;
+            };
+            if text.trim().is_empty() {
+                ui.label(RichText::new(if still_changed { "No diff to show" } else { "No changes left in this file" }).color(c(col::DIM)));
+                return;
+            }
+            let whole_file = text.starts_with("@@ -0,0") || !text.contains("@@");
+            egui::ScrollArea::both().id_salt("scm-diff").auto_shrink([false, false]).show(ui, |ui| {
+                for h in diff_hunks(&text) {
+                    ui.horizontal(|ui| {
+                        let header = h.lines().next().unwrap_or("").to_string();
+                        ui.label(RichText::new(header).monospace().size(11.5).color(c(col::ACCENT)));
+                        if whole_file {
+                            return;
+                        }
+                        let (p1, h1) = (path.clone(), h.clone());
+                        if staged {
+                            if ui.small_button("Unstage").clicked() {
+                                action = Some(Box::new(move |a: &mut Self| a.run_op("Unstaging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Unstage).map(|_| String::new()))));
+                            }
+                        } else {
+                            if ui.small_button("Stage").clicked() {
+                                action = Some(Box::new(move |a: &mut Self| a.run_op("Staging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Stage).map(|_| String::new()))));
+                            }
+                            let (p2, h2) = (path.clone(), h.clone());
+                            if ui.small_button("Discard").clicked() {
+                                action = Some(Box::new(move |a: &mut Self| a.run_op("Discarding…", move |r| r.apply_hunk(&p2, &h2, HunkMode::Discard).map(|_| String::new()))));
+                            }
                         }
                     });
-                });
-                let whole_file = text.starts_with("@@ -0,0") || !text.contains("@@");
-                egui::ScrollArea::both().id_salt("scm-diff").auto_shrink([false, false]).show(ui, |ui| {
-                    for (hi, h) in diff_hunks(&text).into_iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let header = h.lines().next().unwrap_or("").to_string();
-                            ui.label(RichText::new(header).monospace().size(11.5).color(c(col::ACCENT)));
-                            if whole_file {
-                                return;
-                            }
-                            let (p1, h1) = (path.clone(), h.clone());
-                            if staged {
-                                if ui.small_button("Unstage").clicked() {
-                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Unstaging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Unstage).map(|_| String::new()))));
-                                }
-                            } else {
-                                if ui.small_button("Stage").clicked() {
-                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Staging…", move |r| r.apply_hunk(&p1, &h1, HunkMode::Stage).map(|_| String::new()))));
-                                }
-                                let (p2, h2) = (path.clone(), h.clone());
-                                if ui.small_button("Discard").clicked() {
-                                    action = Some(Box::new(move |a: &mut Self| a.run_op("Discarding…", move |r| r.apply_hunk(&p2, &h2, HunkMode::Discard).map(|_| String::new()))));
-                                }
-                            }
-                            let _ = hi;
+                    for l in h.lines().skip(1) {
+                        let (bg, fg) = match l.chars().next() {
+                            Some('+') => (c(col::DIFF_ADDED_BG), c(col::TEXT)),
+                            Some('-') => (c(col::DIFF_REMOVED_BG), c(col::TEXT)),
+                            _ => (Color32::TRANSPARENT, c(col::DIM)),
+                        };
+                        Frame::new().fill(bg).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(l).monospace().size(12.0).color(fg));
                         });
-                        for l in h.lines().skip(1) {
-                            let (bg, fg) = match l.chars().next() {
-                                Some('+') => (c(col::DIFF_ADDED_BG), c(col::TEXT)),
-                                Some('-') => (c(col::DIFF_REMOVED_BG), c(col::TEXT)),
-                                _ => (Color32::TRANSPARENT, c(col::DIM)),
-                            };
-                            Frame::new().fill(bg).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(l).monospace().size(12.0).color(fg));
-                            });
-                        }
-                        ui.add_space(4.0);
                     }
-                    if text.is_empty() {
-                        ui.label(RichText::new("Loading…").color(c(col::DIM)));
-                    }
-                });
-            }
+                    ui.add_space(4.0);
+                }
+            });
         });
         if let Some(f) = action {
             f(self);
