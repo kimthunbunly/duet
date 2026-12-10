@@ -19,7 +19,17 @@ It is written in Rust with [egui](https://github.com/emilk/egui): no Electron, n
 VS Code underneath. It starts in a moment and stays fast on big files (a 100,000-line file opens
 in a few milliseconds).
 
-Duet is a desktop port of **copane**, a terminal editor, and keeps its behaviour and keys.
+### Ported from copane
+
+Duet is a port of [**copane**](https://github.com/sevheng/copane), a terminal code editor with
+an AI pane, written in TypeScript on Bun and OpenTUI. Duet keeps copane's behaviour, keys and
+config keys, so it should feel familiar if you have used copane.
+
+Why a port? In daily use copane still has bugs and does not feel stable enough to rely on.
+Duet rebuilds the same idea as a native Rust desktop app, aiming for something steadier and
+faster. Credit
+for the original design goes to copane and its authors; see [PLAN.md](PLAN.md) for how each
+part maps across.
 
 > **Status: early.** Duet is usable day to day but still being ported; see [PLAN.md](PLAN.md)
 > for what is done and what is next. Expect rough edges, and please report them.
