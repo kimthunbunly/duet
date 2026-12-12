@@ -62,6 +62,11 @@ pub struct Session {
     started_at: Instant,
     /// The CLI's opening question ("trust this folder?") was seen.
     asked: bool,
+    /// A terminal's command finished while you were elsewhere: its exit code (`None`: not known,
+    /// the shell sends no OSC 133 marks and the output went quiet).
+    done: Option<Option<i32>>,
+    /// How many of the shell's commands had finished at the last look.
+    seen_finished: u64,
 }
 
 impl Kind {
@@ -244,20 +249,23 @@ impl AiPane {
     }
 
     fn spawn(&self, kind: &Kind, cwd: &Path, size: (u16, u16), cell: &Cell) -> Result<Terminal, String> {
-        let (program, args) = match kind {
+        let (program, args, mut env) = match kind {
             Kind::Agent { command, args, claude_session } => {
                 let exe = duet_term::which(command, cwd).ok_or_else(|| format!("\"{command}\" not found in PATH"))?;
                 let args = match claude_session {
                     Some(id) => ai::claude_args(args, id),
                     None => args.clone(),
                 };
-                (exe.to_string_lossy().into_owned(), args)
+                (exe.to_string_lossy().into_owned(), args, HashMap::new())
             }
-            Kind::Terminal | Kind::Service { .. } => (duet_term::user_shell(), vec!["-l".into()]),
+            Kind::Terminal | Kind::Service { .. } => {
+                // The shell marks its commands (OSC 133): the tab knows when one ends.
+                let sh = duet_term::shell_command();
+                (sh.program, sh.args, sh.env)
+            }
         };
         let ctx = self.ctx.clone();
         let scrollback = (self.config.max_scrollback_bytes / 120).clamp(1000, 100_000) as usize;
-        let mut env = HashMap::new();
         // Don't let a nested Claude Code think it runs inside this one's session.
         for k in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
             if std::env::var_os(k).is_some() {
@@ -310,6 +318,8 @@ impl AiPane {
             changes: None,
             started_at: Instant::now(),
             asked: false,
+            done: None,
+            seen_finished: 0,
         });
         self.active = self.sessions.len() - 1;
     }
@@ -351,6 +361,7 @@ impl AiPane {
         if n > 0 {
             self.active = ((self.active as isize + delta).rem_euclid(n)) as usize;
             self.sessions[self.active].attention = None;
+            self.sessions[self.active].done = None;
         }
     }
 
@@ -443,6 +454,7 @@ impl AiPane {
             match s.attention {
                 Some(StretchEnd::Waiting) => return Some(StretchEnd::Waiting),
                 Some(e) => best = Some(e),
+                None if s.done.is_some() => best = Some(StretchEnd::Finished),
                 None => {}
             }
         }
@@ -493,6 +505,12 @@ impl AiPane {
         let mut quiet = vec![];
         let mut exited_ok: Vec<u64> = vec![];
         for (i, s) in self.sessions.iter_mut().enumerate() {
+            let looking = focused && window_focused && i == self.active;
+            if !s.is_agent()
+                && let Some((cmd, last)) = s.term.as_ref().map(|t| (t.command(), t.last_output_ms()))
+            {
+                Self::watch_command(s, cmd, last, looking, window_focused, self.config.notify, &self.ctx, out);
+            }
             let Some(t) = &s.term else { continue };
             if let Some(text) = t.take_clipboard() {
                 out.copy = Some(text);
@@ -503,7 +521,6 @@ impl AiPane {
                 if s.watch.pending() {
                     self.ctx.request_repaint_after(Duration::from_millis(ai::QUIET_MS / 2));
                 }
-                let looking = focused && window_focused && i == self.active;
                 let end = s.watch.tick(now, || {
                     let rows = t.rows as usize;
                     (0..rows).map(|r| t.screen_row_text(r)).collect::<Vec<_>>().join(" ")
@@ -578,6 +595,49 @@ impl AiPane {
         }
     }
 
+    /// A terminal's command finished (its shell's OSC 133 marks say so; without them, the output
+    /// went quiet a while after Enter, in a plain terminal): its tab shows it if you weren't
+    /// looking, and a long one (10 s or more) is announced.
+    #[allow(clippy::too_many_arguments)]
+    fn watch_command(s: &mut Session, cmd: duet_term::CommandState, last: u64, looking: bool, window_focused: bool, notify: NotifyMode, ctx: &egui::Context, out: &mut PaneOutput) {
+        let finished = if cmd.marks {
+            s.submitted_at = None;
+            let new = cmd.finished > s.seen_finished;
+            s.seen_finished = cmd.finished;
+            new.then_some((cmd.last_code, cmd.last_ms))
+        } else if let Some(at) = s.submitted_at.filter(|_| s.kind == Kind::Terminal) {
+            let quiet = now_ms().saturating_sub(last) >= TERMINAL_QUIET_MS;
+            let since_enter = at.elapsed().as_millis() as u64;
+            if since_enter >= 3000 && quiet && last + since_enter > now_ms() {
+                // Printed after Enter, then nothing for a while.
+                s.submitted_at = None;
+                Some((None, since_enter.saturating_sub(TERMINAL_QUIET_MS)))
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+                None
+            }
+        } else {
+            s.seen_finished = cmd.finished;
+            None
+        };
+        let Some((code, ms)) = finished else { return };
+        if looking {
+            return;
+        }
+        s.done = Some(code);
+        if ms < LONG_COMMAND_MS || notify == NotifyMode::Off {
+            return;
+        }
+        let msg = match code {
+            Some(0) | None => format!("{}: the command finished", s.name),
+            Some(n) => format!("{}: the command failed (exit {n})", s.name),
+        };
+        if notify == NotifyMode::Desktop || !window_focused {
+            crate::os_notify::send("Duet", &msg);
+        }
+        out.notice = Some((msg, matches!(code, Some(n) if n != 0)));
+    }
+
     // ---- drawing ----
 
     /// `on_submit` runs when a prompt is submitted to an agent working in the project, before the
@@ -607,6 +667,7 @@ impl AiPane {
             return out;
         };
         s.attention = None;
+        s.done = None;
         let Some(t) = s.term.as_mut() else {
             let msg = s.start_error.clone().unwrap_or_default();
             painter.text(rect.center(), Align2::CENTER_CENTER, format!("{msg}\nSet \"ai.command\" in the config (F1 → Open settings)."), FontId::proportional(13.0), c(col::ERROR));
@@ -636,6 +697,12 @@ impl AiPane {
                         _ => {}
                     }
                 }
+            }
+            if s.kind == Kind::Terminal
+                && !t.command().marks
+                && events.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, .. }))
+            {
+                s.submitted_at = Some(Instant::now());
             }
             for ev in events {
                 if Self::input(t, ev, &mut self.skip_text, &mut out) {
@@ -989,6 +1056,13 @@ impl AiPane {
                 (col::WARN, "Waiting for your answer")
             } else if s.attention.is_some() {
                 (col::ACCENT, "Finished: new output")
+            } else if let Some(code) = s.done {
+                match code {
+                    Some(0) | None => (col::ACCENT, "The command finished"),
+                    Some(_) => (col::ERROR, "The command failed"),
+                }
+            } else if s.running() && !s.is_agent() && s.term.as_ref().is_some_and(|t| t.command().marks && t.command().running_since.is_none()) {
+                (col::DIM, "At the prompt")
             } else if s.running() {
                 (col::OK, "Running")
             } else {
@@ -1351,6 +1425,11 @@ struct SentinelShared {
 
 /// The pane stopped running for this long: the window draws no frames.
 const STALLED_MS: u64 = 1200;
+
+/// A plain terminal (no OSC 133 marks): its command is taken as finished after this much quiet.
+const TERMINAL_QUIET_MS: u64 = 2000;
+/// A terminal command that ran this long is announced when it ends (a notice, a notification).
+const LONG_COMMAND_MS: u64 = 10_000;
 
 impl Sentinel {
     fn start(mode: NotifyMode, ctx: egui::Context) -> Self {

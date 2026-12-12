@@ -4,6 +4,9 @@
 
 pub mod input;
 pub mod palette;
+mod shell;
+
+pub use shell::{ShellCommand, shell_command};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -37,9 +40,44 @@ struct Shared {
     /// When the program last printed something (ms since the epoch).
     last_output: AtomicU64,
     wakeup: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// What the shell's OSC 133 marks said about its commands.
+    command: Mutex<CommandState>,
+}
+
+/// A shell's commands, as its OSC 133 marks tell them (see `shell_command`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandState {
+    /// The shell sends the marks (without them the rest stays empty).
+    pub marks: bool,
+    /// When the running command started (ms since the epoch); `None` at the prompt.
+    pub running_since: Option<u64>,
+    /// How many commands have finished so far.
+    pub finished: u64,
+    /// The last finished command's exit code, and how long it ran (ms).
+    pub last_code: Option<i32>,
+    pub last_ms: u64,
 }
 
 impl Shared {
+    fn apply(&self, marks: &[shell::Mark]) {
+        let now = now_ms();
+        let mut c = self.command.lock().unwrap();
+        for m in marks {
+            c.marks = true;
+            match *m {
+                shell::Mark::Prompt => {}
+                shell::Mark::Start => c.running_since = Some(now),
+                shell::Mark::Done(code) => {
+                    if let Some(since) = c.running_since.take() {
+                        c.finished += 1;
+                        c.last_code = code;
+                        c.last_ms = now.saturating_sub(since);
+                    }
+                }
+            }
+        }
+    }
+
     fn write(&self, s: String) {
         if let Some(tx) = self.sender.lock().unwrap().as_ref() {
             let _ = tx.send(Msg::Input(Cow::Owned(s.into_bytes())));
@@ -164,6 +202,9 @@ impl Terminal {
         let pid = pty.child().id();
         #[cfg(not(unix))]
         let pid = 0;
+        // The PTY's output is read through the OSC 133 scanner on its way to the emulator.
+        #[cfg(unix)]
+        let pty = tee::TeePty::new(pty, Arc::clone(&shared))?;
         let event_loop = EventLoop::new(Arc::clone(&term), listener, pty, true, false)?;
         let sender = event_loop.channel();
         *shared.sender.lock().unwrap() = Some(sender.clone());
@@ -226,6 +267,11 @@ impl Terminal {
     /// Text the program put on the clipboard (OSC 52) since the last call.
     pub fn take_clipboard(&self) -> Option<String> {
         self.shared.clipboard.lock().unwrap().take()
+    }
+
+    /// The shell's commands (running, finished, exit code), from its OSC 133 marks.
+    pub fn command(&self) -> CommandState {
+        *self.shared.command.lock().unwrap()
     }
 
     /// When the program last printed something (ms since the epoch; 0: never).
@@ -318,6 +364,82 @@ impl WatchHandle {
     }
 }
 
+/// The PTY with its reads passed through the OSC 133 scanner (the emulator drops those marks).
+#[cfg(unix)]
+mod tee {
+    use super::{Arc, Shared, shell};
+    use alacritty_terminal::event::{OnResize, WindowSize};
+    use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
+    use polling::{Event, PollMode, Poller};
+    use std::fs::File;
+    use std::io::{self, Read};
+
+    pub(crate) struct TeePty {
+        pty: Pty,
+        reader: TeeReader,
+    }
+
+    pub(crate) struct TeeReader {
+        /// The PTY master again (a dup: same open file, so the same reads and readiness).
+        file: File,
+        scan: shell::Osc133,
+        marks: Vec<shell::Mark>,
+        shared: Arc<Shared>,
+    }
+
+    impl TeePty {
+        pub(crate) fn new(pty: Pty, shared: Arc<Shared>) -> io::Result<TeePty> {
+            let file = pty.file().try_clone()?;
+            Ok(TeePty { pty, reader: TeeReader { file, scan: shell::Osc133::default(), marks: vec![], shared } })
+        }
+    }
+
+    impl Read for TeeReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.file.read(buf)?;
+            self.scan.feed(&buf[..n], &mut self.marks);
+            if !self.marks.is_empty() {
+                self.shared.apply(&self.marks);
+                self.marks.clear();
+            }
+            Ok(n)
+        }
+    }
+
+    impl EventedReadWrite for TeePty {
+        type Reader = TeeReader;
+        type Writer = File;
+
+        unsafe fn register(&mut self, poller: &Arc<Poller>, interest: Event, mode: PollMode) -> io::Result<()> {
+            unsafe { self.pty.register(poller, interest, mode) }
+        }
+        fn reregister(&mut self, poller: &Arc<Poller>, interest: Event, mode: PollMode) -> io::Result<()> {
+            self.pty.reregister(poller, interest, mode)
+        }
+        fn deregister(&mut self, poller: &Arc<Poller>) -> io::Result<()> {
+            self.pty.deregister(poller)
+        }
+        fn reader(&mut self) -> &mut TeeReader {
+            &mut self.reader
+        }
+        fn writer(&mut self) -> &mut File {
+            self.pty.writer()
+        }
+    }
+
+    impl EventedPty for TeePty {
+        fn next_child_event(&mut self) -> Option<ChildEvent> {
+            self.pty.next_child_event()
+        }
+    }
+
+    impl OnResize for TeePty {
+        fn on_resize(&mut self, size: WindowSize) {
+            self.pty.on_resize(size)
+        }
+    }
+}
+
 fn row_text(term: &Term<Listener>, line: Line) -> String {
     use alacritty_terminal::term::cell::Flags;
     let grid = term.grid();
@@ -374,6 +496,31 @@ mod tests {
         assert!(wait(&t, |t| t.text_lines(10).iter().any(|l| l == "got:abc")), "{:?}", t.text_lines(10));
         assert!(wait(&t, |t| t.exited().is_some()));
         assert_eq!(t.exited(), Some(Some(0)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reads_a_commands_marks() {
+        let t = Terminal::spawn(SpawnOptions {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf '\\033]133;A\\007\\033]133;C\\007'; sleep 0.2; printf 'done\\033]133;D;3\\007'; read x".into()],
+            cwd: std::env::temp_dir(),
+            env: HashMap::new(),
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+            scrollback: 1000,
+            on_wakeup: Box::new(|| {}),
+        })
+        .unwrap();
+        assert!(wait(&t, |t| t.command().finished == 1), "{:?}", t.command());
+        let c = t.command();
+        assert!(c.marks && c.running_since.is_none());
+        assert_eq!(c.last_code, Some(3));
+        assert!(c.last_ms >= 150, "{c:?}");
+        assert!(t.text_lines(10).iter().any(|l| l == "done"));
+        t.kill();
     }
 
     #[test]
