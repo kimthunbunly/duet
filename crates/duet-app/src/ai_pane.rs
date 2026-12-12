@@ -64,6 +64,19 @@ pub struct Session {
     asked: bool,
 }
 
+impl Kind {
+    /// The tab's icon: Claude's sparkle, another agent's robot, a terminal, a dev server's ▶.
+    pub fn icon(&self) -> &'static str {
+        use crate::style::icon;
+        match self {
+            Kind::Agent { command, .. } if Path::new(command).file_name().is_some_and(|n| n == "claude") => icon::SPARKLE,
+            Kind::Agent { .. } => icon::ROBOT,
+            Kind::Terminal => icon::TERMINAL,
+            Kind::Service { .. } => icon::PLAY,
+        }
+    }
+}
+
 impl Session {
     pub fn is_agent(&self) -> bool {
         matches!(self.kind, Kind::Agent { .. })
@@ -981,50 +994,57 @@ impl AiPane {
             } else {
                 (col::GUTTER_FG, "Stopped")
             };
+            // Inside the chip: kind icon, title, status dot, ↻ (a dev server's), ×.
+            let service = matches!(s.kind, Kind::Service { .. });
             let galley = painter.layout_no_wrap(s.label(), FontId::proportional(12.5), c(col::TEXT));
-            let w = galley.size().x + 46.0;
+            let w = 30.0 + galley.size().x + 14.0 + if service { 22.0 } else { 0.0 } + 26.0;
             let tab = Rect::from_min_size(pos2(x, rect.top() + 5.0), vec2(w, rect.height() - 10.0));
+            let label_x = tab.left() + 30.0;
+            let dot_c = pos2(label_x + galley.size().x + 9.0, tab.center().y);
+            let restart_rect = service.then(|| Rect::from_center_size(pos2(dot_c.x + 17.0, tab.center().y), vec2(18.0, 18.0)));
+            let close_rect = Rect::from_center_size(pos2(tab.right() - 12.0, tab.center().y), vec2(16.0, 16.0));
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            // The last tab has no ×: restart it instead (Enter, once it exits).
+            let one = n_tabs < 2;
+            let over_close = !one && pointer.is_some_and(|p| close_rect.contains(p));
+            let over_restart = restart_rect.is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
+            let tip = if over_restart { "Restart the dev server" } else if over_close { "Close" } else { tip };
             let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click()).on_hover_text(tip);
             if active {
                 painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::TAB_ACTIVE_BG));
             } else if resp.hovered() {
                 painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::CURRENT_LINE_BG));
             }
-            painter.circle_filled(pos2(tab.left() + 12.0, tab.center().y), 3.5, c(dot));
             let text_color = if active { c(col::TEXT) } else { c(col::DIM) };
-            painter.galley(pos2(tab.left() + 22.0, tab.center().y - galley.size().y / 2.0), galley, text_color);
-            let close_rect = Rect::from_center_size(pos2(tab.right() - 12.0, tab.center().y), vec2(16.0, 16.0));
-            let over_close = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| close_rect.contains(p));
-            // The last tab has no ×: restart it instead (Enter, once it exits).
-            let one = n_tabs < 2;
-            let over_close = over_close && !one;
+            painter.text(pos2(tab.left() + 17.0, tab.center().y), Align2::CENTER_CENTER, s.kind.icon(), FontId::monospace(13.0), text_color);
+            painter.galley(pos2(label_x, tab.center().y - galley.size().y / 2.0), galley, text_color);
+            painter.circle_filled(dot_c, 3.5, c(dot));
+            // A dev server's tab: ↻ restarts it (a fresh shell running its command again).
+            if let Some(r) = restart_rect
+                && (active || resp.hovered())
+            {
+                if over_restart {
+                    painter.rect_filled(r, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
+                }
+                painter.text(r.center(), Align2::CENTER_CENTER, crate::style::icon::REFRESH, FontId::monospace(12.0), c(if over_restart { col::TEXT } else { col::DIM }));
+            }
             if (resp.hovered() || active) && !one {
                 if over_close {
                     painter.rect_filled(close_rect, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
                 }
                 painter.text(close_rect.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, FontId::monospace(12.0), c(if over_close { col::TEXT } else { col::DIM }));
             }
-            // A dev server's tab: ↻ restarts it (a fresh shell running its command again).
-            if active && matches!(s.kind, Kind::Service { .. }) {
-                let r = Rect::from_center_size(pos2(tab.right() + 12.0, tab.center().y), vec2(18.0, 18.0));
-                let rr = ui.interact(r, ui.scope_id().with(("ai-restart", s.id)), Sense::click()).on_hover_text("Restart the dev server");
-                let over_restart = rr.hovered();
-                if over_restart {
-                    painter.rect_filled(r, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
-                }
-                painter.text(r.center(), Align2::CENTER_CENTER, "↻", FontId::proportional(13.0), c(if over_restart { col::TEXT } else { col::DIM }));
-                if rr.clicked() {
-                    restart = Some(i);
-                }
-            }
             if resp.clicked() {
-                if over_close { close = Some(i) } else { activate = Some(i) }
+                if over_close {
+                    close = Some(i)
+                } else if over_restart {
+                    restart = Some(i)
+                } else {
+                    activate = Some(i)
+                }
             }
             if resp.middle_clicked() && !one {
                 close = Some(i);
-            }
-            if active && matches!(s.kind, Kind::Service { .. }) {
-                x += 22.0;
             }
             x += w + 4.0;
         }
