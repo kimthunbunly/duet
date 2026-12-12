@@ -70,8 +70,7 @@ pane says how to set a different command. `git` and any language servers you use
 
 ### Download a release
 
-Prebuilt builds will be attached to each [GitHub release](https://github.com/kimthunbunly/duet/releases)
-(none is published yet; until then, build from source below):
+Prebuilt builds are attached to each [GitHub release](https://github.com/kimthunbunly/duet/releases):
 
 | Platform | File |
 | --- | --- |

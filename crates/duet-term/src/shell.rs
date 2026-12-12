@@ -206,7 +206,9 @@ unfunction __duet_src
 
 // bash: `--init-file` replaces the startup files, so it reads the login ones itself. The DEBUG
 // trap marks a command's start (PS0 is too new for macOS's bash 3.2); it is armed by the last
-// thing PROMPT_COMMAND runs, so the prompt's own commands don't count.
+// thing PROMPT_COMMAND runs, so the prompt's own commands don't count. Newer bash (unlike 3.2)
+// also runs the trap for PROMPT_COMMAND, so after an empty line it fires while still armed:
+// the prompt's own functions are skipped, and `__duet_prompt` disarms before the user's part.
 const BASH_RC: &str = r#"[ -r /etc/profile ] && . /etc/profile
 for __duet_f in ~/.bash_profile ~/.bash_login ~/.profile; do
   if [ -r "$__duet_f" ]; then . "$__duet_f"; break; fi
@@ -214,6 +216,7 @@ done
 unset __duet_f
 __duet_prompt() {
   local ret=$?
+  __duet_armed=
   if [ -n "$__duet_ran" ]; then printf '\e]133;D;%s\a' "$ret"; fi
   __duet_ran=
   printf '\e]133;A\a'
@@ -222,7 +225,8 @@ __duet_prompt() {
 __duet_arm() { __duet_armed=1; }
 __duet_debug() {
   # An empty line: the next thing run is the prompt's own function, not a command.
-  if [ -n "$__duet_armed" ] && [ "$BASH_COMMAND" != __duet_prompt ]; then
+  case "$BASH_COMMAND" in __duet_prompt*|__duet_arm) return ;; esac
+  if [ -n "$__duet_armed" ]; then
     __duet_armed=
     __duet_ran=1
     printf '\e]133;C\a'
