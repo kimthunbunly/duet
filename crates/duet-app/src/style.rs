@@ -108,7 +108,9 @@ pub mod icon {
     pub const WARNING: &str = "\u{ea6c}";
     pub const ERROR: &str = "\u{ea87}";
     pub const FOLDER: &str = "\u{ea83}";
-    pub const PULSE: &str = "\u{eb31}";
+    /// CPU and memory, as SF Symbols' `cpu` and `memorychip` (Doctor Mac State's menu bar).
+    pub const CPU: &str = "\u{f4bc}";
+    pub const MEMORY: &str = "\u{efc5}";
     pub const TERMINAL: &str = "\u{ea85}";
     pub const PLAY: &str = "\u{eb2c}";
     pub const ROBOT: &str = "\u{eb99}";

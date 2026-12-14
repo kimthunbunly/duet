@@ -357,9 +357,23 @@ pub fn describe_usage(u: &Usage) -> String {
     out.join("\n")
 }
 
-/// The status bar text: "<pulse> 1.2G 3%".
-pub fn usage_text(u: &Usage) -> String {
-    format!("{} {} {}%", style::icon::PULSE, format_bytes(u.total.0), u.total.1.round())
+/// CPU at or above this (% of one core) shows in red, as Doctor Mac State's 90%.
+const CPU_ALERT: f32 = 90.0;
+
+/// The status bar item: "<cpu> 3%  <memory> 1.2G". The numbers are monospaced and padded so
+/// the item keeps its width as they change.
+pub fn usage_job(u: &Usage) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    use egui::Align;
+    let fmt = |size: f32, color| TextFormat { font_id: FontId::monospace(size), color: c(color), valign: Align::Center, ..Default::default() };
+    let (icon, num) = (fmt(13.0, col::DIM), fmt(12.0, col::HEADER_FG));
+    let cpu = u.total.1.round();
+    let mut job = LayoutJob::default();
+    job.append(style::icon::CPU, 0.0, icon.clone());
+    job.append(&format!("{:>3}%", cpu as u32), 4.0, if cpu >= CPU_ALERT { fmt(12.0, col::ERROR) } else { num.clone() });
+    job.append(style::icon::MEMORY, 10.0, icon);
+    job.append(&format!("{:>4}", format_bytes(u.total.0)), 4.0, num);
+    job
 }
 
 /// Samples Duet's usage every 2 s on a thread while it is alive.
