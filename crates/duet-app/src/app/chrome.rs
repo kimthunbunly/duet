@@ -335,7 +335,7 @@ impl CopaneApp {
                 }
                 // Duet plus the language servers, agents and terminals it started; click for each one's share.
                 if let Some(u) = self.resources.as_ref().and_then(|r| r.latest())
-                    && ui.add(egui::Button::new(super::workspace::usage_job(&u)).frame_when_inactive(false)).on_hover_text("CPU (% of one core) and memory of Duet and what it started").clicked()
+                    && super::workspace::usage_item(ui, &u).on_hover_text("CPU (% of one core) and memory of Duet and what it started").clicked()
                 {
                     info = Some(super::workspace::describe_usage(&u));
                 }

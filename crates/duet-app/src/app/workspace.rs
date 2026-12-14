@@ -360,21 +360,43 @@ pub fn describe_usage(u: &Usage) -> String {
 /// CPU at or above this (% of one core) shows in red, as Doctor Mac State's 90%.
 const CPU_ALERT: f32 = 90.0;
 
-/// The status bar item: "<cpu> 3%  <memory> 1.2G". The numbers are monospaced and padded so
-/// the item keeps its width as they change.
-pub fn usage_job(u: &Usage) -> egui::text::LayoutJob {
-    use egui::text::{LayoutJob, TextFormat};
-    use egui::Align;
-    let fmt = |size: f32, color| TextFormat { font_id: FontId::monospace(size), color: c(color), valign: Align::Center, ..Default::default() };
-    let (icon, num) = (fmt(13.0, col::DIM), fmt(12.0, col::HEADER_FG));
+/// The status bar item: "<cpu> 3%    <memory>  1.2G", with SF Symbols' `cpu` and `memorychip`
+/// on macOS (as Doctor Mac State's menu bar) and look-alike font glyphs elsewhere. The numbers
+/// are monospaced and padded so the item keeps its width as they change.
+pub fn usage_item(ui: &mut egui::Ui, u: &Usage) -> egui::Response {
+    let num = |t: String, color| egui::Label::new(RichText::new(t).font(FontId::monospace(12.0)).color(c(color))).selectable(false);
+    let icon = |ui: &mut egui::Ui, name: &str, glyph: &str| {
+        // The point size of the numbers' text, as Doctor Mac State's; drawn at the screen's
+        // pixel density and shown at its own size, so it stays sharp.
+        let ppp = ui.ctx().pixels_per_point();
+        match crate::sf_symbols::texture(ui.ctx(), name, (12.0 * ppp).round()) {
+            Some(t) => {
+                ui.add(egui::Image::new((t.id(), t.resolution_vec2() / ppp)).tint(c(col::HEADER_FG)));
+            }
+            None => {
+                ui.add(egui::Label::new(RichText::new(glyph).font(FontId::monospace(13.0)).color(c(col::HEADER_FG))).selectable(false));
+            }
+        }
+    };
     let cpu = u.total.1.round();
-    let mut job = LayoutJob::default();
-    job.append(style::icon::CPU, 0.0, icon.clone());
-    job.append(&format!("{:>3}%", cpu as u32), 4.0, if cpu >= CPU_ALERT { fmt(12.0, col::ERROR) } else { num.clone() });
-    job.append(style::icon::MEMORY, 10.0, icon);
-    // format_bytes is at most 5 wide ("12.3G", "1000M").
-    job.append(&format!("{:>5}", format_bytes(u.total.0)), 4.0, num);
-    job
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            icon(ui, "cpu", style::icon::CPU);
+            // Left aligned against its icon; the padding after it keeps the memory icon in place.
+            ui.add(num(format!("{:<4}", format!("{}%", cpu as u32)), if cpu >= CPU_ALERT { col::ERROR } else { col::HEADER_FG }));
+            ui.add_space(4.0);
+            icon(ui, "memorychip", style::icon::MEMORY);
+            // format_bytes is at most 5 wide ("12.3G", "1000M").
+            ui.add(num(format!("{:>5}", format_bytes(u.total.0)), col::HEADER_FG));
+        })
+        .response
+        .interact(egui::Sense::click());
+    if r.hovered() {
+        ui.painter().set(bg, egui::epaint::RectShape::filled(r.rect.expand2(egui::vec2(4.0, 1.0)), 3.0, ui.visuals().widgets.hovered.weak_bg_fill));
+    }
+    r
 }
 
 /// Samples Duet's usage every 2 s on a thread while it is alive.

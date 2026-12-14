@@ -10,6 +10,7 @@ mod keys;
 mod line_ops;
 mod markdown_view;
 mod os_notify;
+mod sf_symbols;
 mod style;
 mod watcher;
 mod welcome;
