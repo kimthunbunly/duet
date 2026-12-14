@@ -112,6 +112,9 @@ pub mod icon {
     pub const TERMINAL: &str = "\u{ea85}";
     pub const PLAY: &str = "\u{eb2c}";
     pub const ROBOT: &str = "\u{eb99}";
+    pub const PREVIEW: &str = "\u{eb2f}";
+    pub const SPLIT: &str = "\u{eb56}";
+    pub const CODE: &str = "\u{eac4}";
 }
 
 // ---- shared widgets ----

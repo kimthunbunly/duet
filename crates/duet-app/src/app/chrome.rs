@@ -5,6 +5,7 @@
 use super::git::Sidebar;
 use super::{CopaneApp, Focus, NoticeKind};
 use crate::style::{self, CRUMB_H, HEADER_H, RADIUS_CHIP, RAIL_W, c, icon};
+use duet_core::buffers::BufKind;
 use duet_core::icons::icon_for;
 use duet_core::theme::ui as col;
 use egui::{Align, Align2, Color32, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, UiBuilder, pos2, vec2};
@@ -564,10 +565,21 @@ impl CopaneApp {
         let area = rect.shrink2(vec2(10.0, 0.0));
         let k = |a: &Self, id: &str| a.keymap.shortcut_for(id).map(|s| format!(" ({s})")).unwrap_or_default();
         let (wrap, blame, max, has_git) = (self.ed.wrap, self.git.file_blame, self.maximized == Some(Focus::Editor), self.git.repo.is_some());
+        let (md_source, md_preview, md_side) = (b.kind == BufKind::Text && super::preview::is_markdown(&b.path), matches!(b.kind, BufKind::Preview { .. }), self.pv.md_side);
         ui.scope_builder(UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if style::icon_button(ui, if max { icon::RESTORE } else { icon::MAXIMIZE }, &format!("Maximize the editor{}", k(self, "view.maximizeEditor")), max).clicked() {
                 cmd = Some("view.maximizeEditor");
+            }
+            if md_source {
+                if style::icon_button(ui, icon::SPLIT, &format!("Preview to the side{}", k(self, "markdown.togglePreviewSide")), md_side).clicked() {
+                    cmd = Some("markdown.togglePreviewSide");
+                }
+                if style::icon_button(ui, icon::PREVIEW, &format!("Open preview{}", k(self, "markdown.openPreview")), false).clicked() {
+                    cmd = Some("markdown.openPreview");
+                }
+            } else if md_preview && style::icon_button(ui, icon::CODE, &format!("Show the source{}", k(self, "markdown.openPreview")), false).clicked() {
+                cmd = Some("markdown.openPreview");
             }
             if has_git && style::icon_button(ui, icon::BLAME, &format!("Blame: who changed each line{}", k(self, "git.toggleFileBlame")), blame).clicked() {
                 cmd = Some("git.toggleFileBlame");
