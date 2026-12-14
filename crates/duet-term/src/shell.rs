@@ -209,6 +209,8 @@ unfunction __duet_src
 // thing PROMPT_COMMAND runs, so the prompt's own commands don't count. Newer bash (unlike 3.2)
 // also runs the trap for PROMPT_COMMAND, so after an empty line it fires while still armed:
 // the prompt's own functions are skipped, and `__duet_prompt` disarms before the user's part.
+// An array PROMPT_COMMAND (bash 5.1+) keeps its items, between ours: arming before one of them
+// would mark it as a command at every prompt.
 const BASH_RC: &str = r#"[ -r /etc/profile ] && . /etc/profile
 for __duet_f in ~/.bash_profile ~/.bash_login ~/.profile; do
   if [ -r "$__duet_f" ]; then . "$__duet_f"; break; fi
@@ -234,7 +236,12 @@ __duet_debug() {
 }
 if [ -z "$(trap -p DEBUG)" ]; then
   trap '__duet_debug' DEBUG
-  PROMPT_COMMAND="__duet_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND};__duet_arm"
+  # bash 5.1+ runs every item of an array PROMPT_COMMAND: ours go first and last.
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]] && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    PROMPT_COMMAND=(__duet_prompt "${PROMPT_COMMAND[@]}" __duet_arm)
+  else
+    PROMPT_COMMAND="__duet_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND};__duet_arm"
+  fi
 fi
 "#;
 
@@ -272,16 +279,16 @@ mod tests {
     /// A real shell started with the hooks (the user's startup files in a scratch folder) marks
     /// a failing command's start and end.
     #[cfg(unix)]
-    fn runs_in(shell: &str) {
+    fn runs_in(shell: &str, profile: &str) {
         use crate::{SpawnOptions, Terminal};
         use std::time::{Duration, Instant};
         if !Path::new(shell).exists() {
             return;
         }
-        let home = std::env::temp_dir().join(format!("duet-shell-test-{}-{}", std::process::id(), shell.replace('/', "_")));
+        let home = std::env::temp_dir().join(format!("duet-shell-test-{}-{}-{}", std::process::id(), shell.replace('/', "_"), profile.len()));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join(".zshrc"), "PS1='$ '\nprecmd() { true; }\n").unwrap();
-        std::fs::write(home.join(".bash_profile"), "PS1='$ '\n").unwrap();
+        std::fs::write(home.join(".bash_profile"), format!("PS1='$ '\n{profile}")).unwrap();
         let cmd = for_shell(shell);
         let mut env = cmd.env.clone();
         env.insert("HOME".into(), home.to_string_lossy().into_owned());
@@ -325,13 +332,20 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn zsh_marks_commands() {
-        runs_in("/bin/zsh");
+        runs_in("/bin/zsh", "");
     }
 
     #[test]
     #[cfg(unix)]
     fn bash_marks_commands() {
-        runs_in("/bin/bash");
+        runs_in("/bin/bash", "");
+    }
+
+    /// The user's PROMPT_COMMAND as an array with several items (bash 5.1+ runs them all).
+    #[test]
+    #[cfg(unix)]
+    fn bash_marks_commands_with_prompt_command_array() {
+        runs_in("/bin/bash", "PROMPT_COMMAND=(true 'history -a')\n");
     }
 
     #[test]
