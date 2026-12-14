@@ -509,12 +509,12 @@ impl CopaneApp {
                     self.focus = Focus::Search;
                 }
             };
+            // The toggles above the fields: replace on the left, match options on the right.
             ui.horizontal(|ui| {
-                if style::icon_button(ui, if p.show_replace { style::icon::CHEVRON_DOWN } else { style::icon::CHEVRON_RIGHT }, "Toggle replace (Ctrl+F)", false).clicked() {
+                let label = RichText::new(format!("{} Replace", if p.show_replace { style::icon::CHEVRON_DOWN } else { style::icon::CHEVRON_RIGHT })).size(12.0).color(c(col::DIM));
+                if ui.add(egui::Button::new(label).frame_when_inactive(false)).on_hover_text("Toggle replace (Ctrl+F)").clicked() {
                     toggle_replace = true;
                 }
-                // Buttons laid out from the right first, so the field gets exactly what is left:
-                // a row wider than the panel makes the resizable sidebar grow every frame.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if style::icon_button_text(ui, ".*", "Regular expression (Alt+R)", p.regex).clicked() {
                         p.regex = !p.regex;
@@ -525,12 +525,13 @@ impl CopaneApp {
                     if style::icon_button_text(ui, "Aa", "Match case (Alt+C)", p.case).clicked() {
                         p.case = !p.case;
                     }
-                    field_row(ui, Field::Query, &mut p.query, "Search");
                 });
             });
+            field_row(ui, Field::Query, &mut p.query, "Search");
             if p.show_replace {
+                // The fields take what the button leaves: a row wider than the panel makes the
+                // resizable sidebar grow every frame.
                 ui.horizontal(|ui| {
-                    ui.add_space(30.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let any = !rows.is_empty();
                         let b = egui::Button::new(RichText::new("⇄ All").size(12.0).color(if any { c(col::TEXT) } else { c(col::DIM) })).fill(if any { c(col::ACCENT_DIM) } else { egui::Color32::TRANSPARENT });
@@ -541,10 +542,7 @@ impl CopaneApp {
                     });
                 });
             }
-            ui.horizontal(|ui| {
-                ui.add_space(30.0);
-                field_row(ui, Field::Files, &mut p.files, "files: src/**, !*.test.ts");
-            });
+            field_row(ui, Field::Files, &mut p.files, "files: src/**, !*.test.ts");
             let (status, bad) = p.status();
             ui.label(RichText::new(status).size(12.0).color(if bad { c(col::ERROR) } else { c(col::DIM) }));
         });
