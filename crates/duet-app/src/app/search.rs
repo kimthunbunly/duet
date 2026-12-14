@@ -500,8 +500,8 @@ impl CopaneApp {
         Frame::new().inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 2 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             let p = &mut self.search;
-            let mut field_row = |ui: &mut egui::Ui, which: Field, text: &mut String, hint: &str, trailing: f32| {
-                let w = (ui.available_width() - trailing).max(60.0);
+            let mut field_row = |ui: &mut egui::Ui, which: Field, text: &mut String, hint: &str| {
+                let w = ui.available_width().max(40.0);
                 let id = ids[which as usize];
                 let r = ui.add(egui::TextEdit::singleline(text).id(id).hint_text(hint).desired_width(w).font(egui::TextStyle::Monospace));
                 if r.clicked() || r.gained_focus() {
@@ -513,31 +513,37 @@ impl CopaneApp {
                 if style::icon_button(ui, if p.show_replace { style::icon::CHEVRON_DOWN } else { style::icon::CHEVRON_RIGHT }, "Toggle replace (Ctrl+F)", false).clicked() {
                     toggle_replace = true;
                 }
-                field_row(ui, Field::Query, &mut p.query, "Search", 3.0 * 28.0);
-                if style::icon_button_text(ui, "Aa", "Match case (Alt+C)", p.case).clicked() {
-                    p.case = !p.case;
-                }
-                if style::icon_button_text(ui, "ab", "Whole word (Alt+W)", p.word).clicked() {
-                    p.word = !p.word;
-                }
-                if style::icon_button_text(ui, ".*", "Regular expression (Alt+R)", p.regex).clicked() {
-                    p.regex = !p.regex;
-                }
+                // Buttons laid out from the right first, so the field gets exactly what is left:
+                // a row wider than the panel makes the resizable sidebar grow every frame.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if style::icon_button_text(ui, ".*", "Regular expression (Alt+R)", p.regex).clicked() {
+                        p.regex = !p.regex;
+                    }
+                    if style::icon_button_text(ui, "ab", "Whole word (Alt+W)", p.word).clicked() {
+                        p.word = !p.word;
+                    }
+                    if style::icon_button_text(ui, "Aa", "Match case (Alt+C)", p.case).clicked() {
+                        p.case = !p.case;
+                    }
+                    field_row(ui, Field::Query, &mut p.query, "Search");
+                });
             });
             if p.show_replace {
                 ui.horizontal(|ui| {
                     ui.add_space(30.0);
-                    field_row(ui, Field::Replace, &mut p.replace, "Replace", 3.0 * 28.0);
-                    let any = !rows.is_empty();
-                    let b = egui::Button::new(RichText::new("⇄ All").size(12.0).color(if any { c(col::TEXT) } else { c(col::DIM) })).fill(if any { c(col::ACCENT_DIM) } else { egui::Color32::TRANSPARENT });
-                    if ui.add_enabled(any, b).on_hover_text("Replace all (Alt+Enter)").clicked() {
-                        replace_all = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let any = !rows.is_empty();
+                        let b = egui::Button::new(RichText::new("⇄ All").size(12.0).color(if any { c(col::TEXT) } else { c(col::DIM) })).fill(if any { c(col::ACCENT_DIM) } else { egui::Color32::TRANSPARENT });
+                        if ui.add_enabled(any, b).on_hover_text("Replace all (Alt+Enter)").clicked() {
+                            replace_all = true;
+                        }
+                        field_row(ui, Field::Replace, &mut p.replace, "Replace");
+                    });
                 });
             }
             ui.horizontal(|ui| {
                 ui.add_space(30.0);
-                field_row(ui, Field::Files, &mut p.files, "files: src/**, !*.test.ts", 0.0);
+                field_row(ui, Field::Files, &mut p.files, "files: src/**, !*.test.ts");
             });
             let (status, bad) = p.status();
             ui.label(RichText::new(status).size(12.0).color(if bad { c(col::ERROR) } else { c(col::DIM) }));
