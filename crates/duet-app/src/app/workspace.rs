@@ -372,7 +372,8 @@ pub fn usage_job(u: &Usage) -> egui::text::LayoutJob {
     job.append(style::icon::CPU, 0.0, icon.clone());
     job.append(&format!("{:>3}%", cpu as u32), 4.0, if cpu >= CPU_ALERT { fmt(12.0, col::ERROR) } else { num.clone() });
     job.append(style::icon::MEMORY, 10.0, icon);
-    job.append(&format!("{:>4}", format_bytes(u.total.0)), 4.0, num);
+    // format_bytes is at most 5 wide ("12.3G", "1000M").
+    job.append(&format!("{:>5}", format_bytes(u.total.0)), 4.0, num);
     job
 }
 
