@@ -477,7 +477,10 @@ impl EditorView<'_> {
             buf.text.selections = vec![Selection { anchor: s, head: e }];
             out.clicked = true;
         } else if resp.drag_started() || resp.clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
+            // A drag is only recognized once the pointer has moved a few points, so anchor it
+            // where the button went down, not where the pointer is now.
+            let at = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
+            if let Some(p) = at {
                 let pos = pos_at(buf, layout, p);
                 if mods.shift {
                     let anchor = buf.text.primary().anchor;
@@ -494,19 +497,22 @@ impl EditorView<'_> {
                 buf.text.break_undo_group();
             }
             out.clicked = true;
-        } else if resp.dragged()
+        } else if (resp.dragged() || resp.drag_stopped())
             && let Some(p) = ui.input(|i| i.pointer.interact_pos())
         {
+            // The release frame counts too: the pointer can move and come up in the same frame,
+            // and skipping it would leave the selection short of where the button was released.
             let pos = pos_at(buf, layout, p);
             let last = buf.text.selections.len() - 1;
             buf.text.selections[last].head = pos;
-            // Auto-scroll when dragging past the edges.
-            if p.y > rect.bottom() {
+            // Auto-scroll when dragging past the edges (not once the button is up).
+            if !resp.dragged() {
+            } else if p.y > rect.bottom() {
                 buf.scroll.1 += m.line_h;
             } else if p.y < rect.top() {
                 buf.scroll.1 -= m.line_h;
             }
-            if !self.wrap {
+            if resp.dragged() && !self.wrap {
                 if p.x > text_rect.right() - m.char_w {
                     buf.scroll.0 += m.char_w * 2.0;
                 } else if p.x < text_left + m.char_w {

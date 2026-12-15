@@ -736,17 +736,28 @@ impl AiPane {
             let offset = term.grid().display_offset();
             let mode = *term.mode();
             let link_click = mods.command || mods.alt;
+            // A drag is only recognized once the pointer has moved a few points, so the selection
+            // starts where the button went down, not where the pointer is now.
             if resp.drag_started() && !link_click
-                && let Some(p) = resp.interact_pointer_pos()
+                && let Some(p) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
             {
                 let (pt, side) = point_at(p, offset);
                 term.selection = Some(Selection::new(SelectionType::Simple, pt, side));
-            } else if resp.dragged()
+                if let Some(now) = resp.interact_pointer_pos()
+                    && let Some(sel) = term.selection.as_mut()
+                {
+                    let (pt, side) = point_at(now, offset);
+                    sel.update(pt, side);
+                }
+            } else if (resp.dragged() || resp.drag_stopped())
                 && let (Some(p), Some(sel)) = (ui.input(|i| i.pointer.interact_pos()), term.selection.as_mut())
             {
+                // The release frame counts too: the pointer can move and come up in the same
+                // frame, and skipping it would copy a selection short of where it was released.
                 let (pt, side) = point_at(p, offset);
                 sel.update(pt, side);
-                if p.y > rect.bottom() {
+                if !resp.dragged() {
+                } else if p.y > rect.bottom() {
                     term.scroll_display(Scroll::Delta(-1));
                 } else if p.y < rect.top() {
                     term.scroll_display(Scroll::Delta(1));
