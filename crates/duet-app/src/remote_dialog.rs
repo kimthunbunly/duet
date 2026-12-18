@@ -218,8 +218,10 @@ impl RemoteDialog {
         }
         Self::title(ui, "Open Remote", "a folder on a server, over SSH");
         let before = self.query.clone();
-        let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Host from ~/.ssh/config, or user@host").font(FontId::proportional(14.5)).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
-        r.request_focus();
+        let id = egui::Id::unique("duet-remote-host");
+        // Focus first, so the field has it while it draws: a field behind can't take it.
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.add(egui::TextEdit::singleline(&mut self.query).id(id).hint_text("Host from ~/.ssh/config, or user@host").font(FontId::proportional(14.5)).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
         if self.query != before {
             self.sel = 0;
         }
@@ -267,15 +269,17 @@ impl RemoteDialog {
                 Self::title(ui, host, "ssh asks");
                 ui.label(RichText::new(&a.q.text).color(c(col::TEXT)));
                 ui.add_space(6.0);
-                let field = ui.add(
+                let id = egui::Id::unique("duet-remote-ask");
+                ui.memory_mut(|m| m.request_focus(id));
+                ui.add(
                     egui::TextEdit::singleline(&mut a.typed)
+                        .id(id)
                         .password(a.q.secret)
                         .hint_text(if a.q.secret { "" } else { "yes" })
                         .font(FontId::proportional(14.0))
                         .margin(Margin::symmetric(8, 6))
                         .desired_width(f32::INFINITY),
                 );
-                field.request_focus();
                 ui.add_space(8.0);
                 let (mut ok, mut cancel) = (enter, esc);
                 ui.horizontal(|ui| {
@@ -432,6 +436,25 @@ impl RemoteDialog {
     }
 }
 
+/// While the dialog is open the keyboard is its alone: take this frame's keyboard events away
+/// before the window behind it draws (its fields may grab focus every frame), and give them
+/// back with [`give_keys`] just before the dialog draws. Pointer events stay.
+pub fn hold_keys(ctx: &egui::Context) -> Vec<egui::Event> {
+    ctx.input_mut(|i| {
+        let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events).into_iter().partition(|e| {
+            matches!(e, egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_))
+        });
+        i.events = rest;
+        keys
+    })
+}
+
+pub fn give_keys(ctx: &egui::Context, keys: Vec<egui::Event>) {
+    if !keys.is_empty() {
+        ctx.input_mut(|i| i.events.extend(keys));
+    }
+}
+
 /// One selectable row: a name and a dim detail. Returns whether it was clicked.
 fn row(ui: &mut egui::Ui, name: &str, detail: &str, selected: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
@@ -450,4 +473,84 @@ fn row(ui: &mut egui::Ui, name: &str, detail: &str, selected: bool) -> bool {
         ui.painter().text(pos2(rect.left() + 10.0 + w + 12.0, cy), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), c(col::DIM));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, d: &mut RemoteDialog, events: Vec<egui::Event>) -> Option<RemoteAction> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut act = None;
+        let mut full = ctx.run_ui(input, |ui| act = d.ui(ui.ctx()));
+        full.textures_delta.clear();
+        act
+    }
+
+    fn key(k: Key) -> egui::Event {
+        egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn a_passphrase_is_typed_into_the_question_and_sent() {
+        let ctx = egui::Context::default();
+        let mut d = RemoteDialog { hosts: vec![], note: None, query: String::new(), sel: 0, stage: Stage::Hosts };
+        let (tx, rx) = channel();
+        let (reply_tx, reply_rx) = channel();
+        tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();
+        d.stage = Stage::Connecting { host: "box".into(), step: Step::Connecting, rx, ask: None };
+        frame(&ctx, &mut d, vec![]);
+        frame(&ctx, &mut d, vec![]);
+        for ch in ["r", "o", "1", " ", "x"] {
+            frame(&ctx, &mut d, vec![egui::Event::Text(ch.into())]);
+        }
+        match &d.stage {
+            Stage::Connecting { ask: Some(a), .. } => assert_eq!(a.typed, "ro1 x"),
+            _ => panic!("left the question"),
+        }
+        assert!(d.query.is_empty(), "nothing went to the host filter");
+        frame(&ctx, &mut d, vec![key(Key::Enter)]);
+        assert_eq!(reply_rx.try_recv().unwrap(), Some("ro1 x".into()));
+        assert!(matches!(d.stage, Stage::Connecting { ask: None, .. }));
+        drop(tx);
+    }
+
+    #[test]
+    fn a_field_behind_that_grabs_focus_gets_none_of_the_typing() {
+        let ctx = egui::Context::default();
+        let mut d = RemoteDialog { hosts: vec![], note: None, query: String::new(), sel: 0, stage: Stage::Hosts };
+        let (tx, rx) = channel();
+        let (reply_tx, _reply_rx) = channel();
+        tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();
+        d.stage = Stage::Connecting { host: "box".into(), step: Step::Connecting, rx, ask: None };
+        let mut behind = String::new();
+        for ch in ["", "", "p", "a", "s", "s"] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+                events: if ch.is_empty() { vec![] } else { vec![egui::Event::Text(ch.into())] },
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                // As the window does: keys held while the project draws.
+                let keys = hold_keys(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // A find bar that takes focus every frame.
+                    ui.add(egui::TextEdit::singleline(&mut behind)).request_focus();
+                });
+                give_keys(ui.ctx(), keys);
+                d.ui(ui.ctx());
+            });
+            full.textures_delta.clear();
+        }
+        assert_eq!(behind, "", "the field behind got nothing");
+        match &d.stage {
+            Stage::Connecting { ask: Some(a), .. } => assert_eq!(a.typed, "pass"),
+            _ => panic!("left the question"),
+        }
+        drop(tx);
+    }
 }

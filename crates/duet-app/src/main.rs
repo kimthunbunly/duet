@@ -105,6 +105,7 @@ impl eframe::App for Shell {
             let page = self.welcome.get_or_insert_with(|| welcome::Welcome::new(duet_core::state::load_recent(), dirs::home_dir().unwrap_or_default(), false));
             // Under Open Remote the page takes no keys: they're typed into the dialog.
             let keys = self.remote.is_none();
+            let held = if keys { vec![] } else { remote_dialog::hold_keys(&ctx) };
             let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), keys)).inner;
             match act {
                 Some(welcome::WelcomeAction::Open(root)) => {
@@ -115,6 +116,7 @@ impl eframe::App for Shell {
                 Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 None => {}
             }
+            remote_dialog::give_keys(&ctx, held);
             self.remote_ui(&ctx);
             return;
         }
@@ -149,6 +151,7 @@ impl eframe::App for Shell {
         app.project_tabs = tabs;
         app.active_project = active;
         app.input_blocked = self.remote.is_some();
+        let held = if app.input_blocked { remote_dialog::hold_keys(&ctx) } else { vec![] };
         for (msg, warn) in notices {
             app.notify_from_shell(msg, warn);
         }
@@ -183,6 +186,7 @@ impl eframe::App for Shell {
             }
             _ => {}
         }
+        remote_dialog::give_keys(&ctx, held);
         self.remote_ui(&ctx);
     }
 }
