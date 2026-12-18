@@ -189,6 +189,8 @@ pub struct CopaneApp {
     pub active_project: usize,
     /// What this project asks of the shell (switch, open, close a tab).
     pub project_req: Option<ProjectReq>,
+    /// A dialog of the window's (Open Remote) is on top: keys are its, not this project's.
+    pub input_blocked: bool,
     /// This project's tab was closed (after the unsaved-work question).
     pub closed: bool,
     /// The welcome page over the editor opens its folder in a new project tab.
@@ -233,6 +235,7 @@ impl CopaneApp {
             project_tabs: vec![],
             active_project: 0,
             project_req: None,
+            input_blocked: false,
             closed: false,
             recent_new_tab: false,
             tree_drag: None,
@@ -1578,7 +1581,7 @@ impl CopaneApp {
     /// Open Recent Folder: the welcome page over everything; picking a folder switches to it.
     fn recent_page_ui(&mut self, ctx: &egui::Context) {
         let Some(mut page) = self.recent_page.take() else { return };
-        let keys = self.modal.is_none();
+        let keys = self.modal.is_none() && !self.input_blocked;
         let mut act = None;
         egui::Area::new(egui::Id::unique("duet-recent-page")).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
             let r = ctx.content_rect();
@@ -1634,7 +1637,7 @@ impl eframe::App for CopaneApp {
             self.title = title;
         }
 
-        let events = if self.modal.is_none() && self.recent_page.is_none() { self.route_keys(&ctx) } else { vec![] };
+        let events = if self.modal.is_none() && self.recent_page.is_none() && !self.input_blocked { self.route_keys(&ctx) } else { vec![] };
         if self.focus == Focus::Tree && self.modal.is_none() {
             self.tree_keys(&events);
         }

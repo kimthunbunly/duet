@@ -103,7 +103,9 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         if self.projects.is_empty() {
             let page = self.welcome.get_or_insert_with(|| welcome::Welcome::new(duet_core::state::load_recent(), dirs::home_dir().unwrap_or_default(), false));
-            let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), true)).inner;
+            // Under Open Remote the page takes no keys: they're typed into the dialog.
+            let keys = self.remote.is_none();
+            let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), keys)).inner;
             match act {
                 Some(welcome::WelcomeAction::Open(root)) => {
                     self.welcome = None;
@@ -146,6 +148,7 @@ impl eframe::App for Shell {
         let app = &mut self.projects[active];
         app.project_tabs = tabs;
         app.active_project = active;
+        app.input_blocked = self.remote.is_some();
         for (msg, warn) in notices {
             app.notify_from_shell(msg, warn);
         }
