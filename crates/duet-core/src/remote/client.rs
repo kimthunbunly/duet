@@ -488,6 +488,21 @@ mod tests {
         assert_eq!(missing.kind(), io::ErrorKind::NotFound, "bun fmt treats a missing tool as no formatter");
     }
 
+    /// Files dropped from this machine are uploaded into the server's folder.
+    #[test]
+    fn dropped_files_upload_to_the_server() {
+        let here = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(here.path().join("assets/icons")).unwrap();
+        std::fs::write(here.path().join("assets/icons/a.svg"), "<svg/>").unwrap();
+        std::fs::write(here.path().join("logo.png"), [0u8, 1, 2, 255]).unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let fs = connect();
+        let got = crate::fileops::import_paths(&fs, &[here.path().join("assets"), here.path().join("logo.png")], server.path(), &|_, _| {}).unwrap();
+        assert_eq!(got.files, 2);
+        assert_eq!(std::fs::read(server.path().join("logo.png")).unwrap(), [0u8, 1, 2, 255], "bytes as they were");
+        assert_eq!(std::fs::read_to_string(server.path().join("assets/icons/a.svg")).unwrap(), "<svg/>");
+    }
+
     /// The tree and the editor's buffers work on a server's folder as on a local one.
     #[test]
     fn tree_and_buffers_over_the_connection() {

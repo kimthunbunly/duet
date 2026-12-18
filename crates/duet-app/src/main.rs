@@ -134,6 +134,16 @@ impl eframe::App for Shell {
                 None => {}
             }
             remote_dialog::give_keys(&ctx, held);
+            // A folder dropped on the welcome page opens as a project (a file: its folder).
+            let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+            if let Some(p) = dropped.filter(|p| p.is_absolute() && self.remote.is_none()) {
+                let dir = if p.is_dir() { Some(p) } else { p.parent().map(std::path::Path::to_path_buf) };
+                if let Some(dir) = dir {
+                    self.welcome = None;
+                    self.open(&ctx, dir);
+                    return;
+                }
+            }
             self.remote_ui(&ctx);
             return;
         }

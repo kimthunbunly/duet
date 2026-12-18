@@ -16,6 +16,7 @@ mod workspace;
 mod agents;
 mod search;
 mod link;
+mod drop;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
 
@@ -148,6 +149,8 @@ pub struct CopaneApp {
     remote: Option<std::sync::Arc<duet_core::remote::RemoteFs>>,
     /// The connection to the server is lost: trying to get it back.
     lost: Option<link::Lost>,
+    /// Files dropped on the window, being copied into the project.
+    import_job: Option<drop::ImportJob>,
     config: Config,
     keymap: Keymap,
     tree: TreeModel,
@@ -265,6 +268,7 @@ impl CopaneApp {
             fs,
             remote: None,
             lost: None,
+            import_job: None,
             tree,
             ai_visible: !config.ai.start_hidden,
             config,
@@ -1031,6 +1035,23 @@ impl CopaneApp {
         if rest.secondary_clicked() && menu.is_none() {
             menu = Some((None, rest.interact_pointer_pos().unwrap_or(area.center())));
         }
+        // Files dragged in from outside: where a drop goes (see drop.rs).
+        if self.files_hovering(ui.ctx()) {
+            let dest = self.drop_target();
+            let p = ui.painter();
+            p.rect_filled(area, 0.0, c(col::ACCENT).gamma_multiply(0.08));
+            p.rect_stroke(area.shrink(1.0), 4.0, egui::Stroke::new(1.5, c(col::ACCENT)), egui::StrokeKind::Inside);
+            let text = format!("Drop to copy into {}", self.rel_or_top(&dest));
+            let hint = "Select another folder in the tree to drop there";
+            let at = pos2(area.center().x, area.bottom() - 40.0);
+            let g = p.layout(text, FontId::proportional(13.0), c(col::TEXT), area.width() - 24.0);
+            let box_ = egui::Rect::from_center_size(at, vec2(g.size().x + 20.0, g.size().y + 30.0)).intersect(area.shrink(6.0));
+            p.rect_filled(box_, 6.0, c(col::RAISED_BG));
+            p.rect_stroke(box_, 6.0, egui::Stroke::new(1.0, c(col::ACCENT)), egui::StrokeKind::Inside);
+            p.galley(pos2(box_.center().x - g.size().x / 2.0, box_.top() + 6.0), g, c(col::TEXT));
+            p.text(pos2(box_.center().x, box_.bottom() - 7.0), Align2::CENTER_BOTTOM, hint, FontId::proportional(11.0), c(col::DIM));
+            ui.ctx().request_repaint();
+        }
         if let (Some(from), Some(pt)) = (&dragging, pointer)
             && drop_dir.is_none()
             && area.contains(pt)
@@ -1663,6 +1684,7 @@ impl eframe::App for CopaneApp {
             self.leave(Leave::Quit, &ctx);
         }
         self.link_tick(&ctx);
+        self.drop_tick(&ctx);
         self.handle_fs_changes();
         self.review_tick(&ctx);
         self.syntax_tick();

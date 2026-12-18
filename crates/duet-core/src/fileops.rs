@@ -125,6 +125,96 @@ pub fn count_entries(fs: &dyn ProjectFs, dir: &Path, cap: usize) -> usize {
     n.min(cap)
 }
 
+// ---- files dropped in from outside ----
+
+/// Most files and bytes one drop copies: a stray drop of a huge folder stops before it starts.
+pub const IMPORT_MAX_FILES: usize = 5_000;
+pub const IMPORT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What a drop copied.
+#[derive(Debug, Default, PartialEq)]
+pub struct Imported {
+    /// The dropped files and folders as they're named in the project now.
+    pub top: Vec<PathBuf>,
+    pub files: usize,
+    pub bytes: u64,
+    /// Links left out (they could point anywhere on this machine).
+    pub skipped_links: usize,
+}
+
+/// `name` in `dir`, or `name 2`, `name 3`… (before the extension) when it's taken.
+pub fn free_name(fs: &dyn ProjectFs, dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !fs.lexists(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| !fs.lexists(p)).expect("a free name")
+}
+
+/// Files and bytes under `sources` (on this machine), links skipped; Err past the limits.
+fn import_size(sources: &[PathBuf]) -> Result<(usize, u64), String> {
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let mut queue: Vec<PathBuf> = sources.to_vec();
+    while let Some(p) = queue.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                queue.extend(rd.flatten().map(|e| e.path()));
+            }
+        } else if meta.is_file() {
+            files += 1;
+            bytes += meta.len();
+        }
+        if files > IMPORT_MAX_FILES || bytes > IMPORT_MAX_BYTES {
+            return Err(format!("That's more than {IMPORT_MAX_FILES} files or {} MB: copy it another way", IMPORT_MAX_BYTES / 1024 / 1024));
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Copy files and folders from this machine into `dest` in the project (on this machine or a
+/// server): a taken name gets a number. Links are left out. `progress(done, total)` is called
+/// after each file.
+pub fn import_paths(fs: &dyn ProjectFs, sources: &[PathBuf], dest: &Path, progress: &dyn Fn(usize, usize)) -> Result<Imported, String> {
+    let (total, _) = import_size(sources)?;
+    let mut out = Imported::default();
+    for src in sources {
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            out.skipped_links += 1;
+            continue;
+        }
+        let to = free_name(fs, dest, &name);
+        // Folder by folder: (from here, to there).
+        let mut queue = vec![(src.clone(), to.clone())];
+        while let Some((from, to)) = queue.pop() {
+            let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+            if meta.file_type().is_symlink() {
+                out.skipped_links += 1;
+            } else if meta.is_dir() {
+                fs.create_dir_all(&to).map_err(io)?;
+                let rd = std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                for e in rd.flatten() {
+                    queue.push((e.path(), to.join(e.file_name())));
+                }
+            } else {
+                let data = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                fs.save(&to, &data).map_err(io)?;
+                out.files += 1;
+                out.bytes += data.len() as u64;
+                progress(out.files, total);
+            }
+        }
+        out.top.push(to);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +256,25 @@ mod tests {
         assert!(!root.join("dir").exists());
         delete_path(&LocalFs, &f).unwrap();
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn dropped_files_and_folders_are_copied_in() {
+        let from = fixture(&[("photo.png", "png"), ("notes/a.md", "a"), ("notes/deep/b.md", "b")]);
+        std::os::unix::fs::symlink("/etc/passwd", from.path().join("notes/link")).unwrap();
+        let to = fixture(&[("photo.png", "taken"), ("docs/x", "")]);
+        let fs = LocalFs;
+        let calls = std::sync::Mutex::new(vec![]);
+        let got = import_paths(&fs, &[from.path().join("photo.png"), from.path().join("notes")], &to.path().join("docs"), &|d, t| calls.lock().unwrap().push((d, t))).unwrap();
+        assert_eq!(got.top, vec![to.path().join("docs/photo.png"), to.path().join("docs/notes")]);
+        assert_eq!((got.files, got.skipped_links), (3, 1));
+        assert_eq!(std::fs::read_to_string(to.path().join("docs/notes/deep/b.md")).unwrap(), "b");
+        assert!(!to.path().join("docs/notes/link").exists(), "links stay out");
+        assert_eq!(calls.lock().unwrap().last(), Some(&(3, 3)));
+        // Again into the root: the taken name gets a number.
+        let got = import_paths(&fs, &[from.path().join("photo.png")], to.path(), &|_, _| {}).unwrap();
+        assert_eq!(got.top, vec![to.path().join("photo 2.png")]);
+        assert_eq!(std::fs::read_to_string(to.path().join("photo.png")).unwrap(), "taken");
+        assert_eq!(free_name(&fs, to.path(), "docs"), to.path().join("docs 2"));
     }
 }
