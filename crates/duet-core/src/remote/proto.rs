@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bumped when a request or answer changes shape; Duet refuses a helper that answers another.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -33,6 +33,11 @@ pub enum Req {
     /// Start watching a folder: answers the watch's id; changes arrive as [`Event`] lines.
     Watch { root: PathBuf },
     Unwatch { watch: u64 },
+    /// Run a program there and answer its output.
+    Run { spec: crate::pfs::RunSpec },
+    ScanRepos { root: PathBuf, depth: u8, submodules: bool },
+    Search { root: PathBuf, opts: crate::project_search::SearchOptions },
+    ChooseFormatters { path: PathBuf, root: PathBuf, setting: crate::config::Formatter, lsp: bool },
 }
 
 /// A line the helper sends on its own (no request): paths that changed under a watch.

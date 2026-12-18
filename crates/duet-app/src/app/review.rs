@@ -470,7 +470,7 @@ impl CopaneApp {
     }
 
     pub(super) fn review_changes(&mut self) {
-        let Some(repo) = duet_core::git::GitRepo::discover(&self.root) else {
+        let Some(repo) = duet_core::git::GitRepo::discover(&self.fs, &self.root) else {
             self.notify("Not a git repository", NoticeKind::Warn);
             return;
         };

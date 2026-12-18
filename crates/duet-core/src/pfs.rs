@@ -101,6 +101,21 @@ pub trait ProjectFs: Send + Sync {
         true
     }
 
+    /// Run a program on that machine (git, a formatter) and wait for it. Blocks: call it off
+    /// the UI thread.
+    fn run(&self, spec: &RunSpec) -> io::Result<RunOutput>;
+
+    /// Git repositories in the project's folders (see `git::scan_repos`).
+    fn scan_repos(&self, root: &Path, depth: u8, submodules: bool) -> Vec<PathBuf>;
+
+    /// The formatters for `path`, as `format::choose` picks them, looking at that machine's
+    /// files.
+    fn choose_formatters(&self, path: &Path, root: &Path, setting: crate::config::Formatter, lsp_can_format: bool) -> Vec<crate::format::Formatter>;
+
+    /// Search the project's files (see `project_search::search_project`). `cancel` is honoured
+    /// on this machine; a server's search runs to the end.
+    fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String>;
+
     // Conveniences on top of the above.
 
     fn exists(&self, path: &Path) -> bool {
@@ -123,6 +138,101 @@ pub trait ProjectFs: Send + Sync {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         String::from_utf8(self.read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+}
+
+/// A program to run: on this machine, or on a server through `duet-remote`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// Written to its stdin (closed after); None: no stdin.
+    pub stdin: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    /// Killed after this long.
+    pub timeout_ms: Option<u64>,
+    /// With PATH as the user's login shell sets it (where npm, nvm or bun put tools). On this
+    /// machine Duet already has it; on a server, commands ssh runs get only the system's.
+    #[serde(default)]
+    pub login_path: bool,
+}
+
+impl RunSpec {
+    pub fn new(program: impl Into<String>, args: &[&str], cwd: &Path) -> Self {
+        Self { program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), cwd: cwd.to_path_buf(), ..Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunOutput {
+    /// None when it was killed (timed out, or a signal).
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl RunOutput {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// Run `spec` here: stdin written and stdout/stderr read on threads (a big input can't
+/// deadlock), killed after its timeout.
+pub fn run_local(spec: &RunSpec) -> io::Result<RunOutput> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args).current_dir(&spec.cwd);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    for k in &spec.env_remove {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd.stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take();
+    let input = spec.stdin.clone().unwrap_or_default().into_bytes();
+    let writer = std::thread::spawn(move || {
+        if let Some(s) = stdin.as_mut() {
+            let _ = s.write_all(&input);
+        }
+        // Dropping stdin closes it.
+    });
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let status = match spec.timeout_ms.map(Duration::from_millis) {
+        None => Some(child.wait()?),
+        Some(timeout) => {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break Some(status);
+                }
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let _ = writer.join();
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    Ok(RunOutput { code: status.and_then(|s| s.code()), stdout, stderr })
 }
 
 /// Called from a watcher's thread when changes are waiting.
@@ -249,6 +359,22 @@ impl ProjectFs for LocalFs {
         .map_err(io::Error::other)?;
         watcher.watch(root, RecursiveMode::Recursive).map_err(io::Error::other)?;
         Ok(Watch::new(pending, Box::new(watcher)))
+    }
+
+    fn run(&self, spec: &RunSpec) -> io::Result<RunOutput> {
+        run_local(spec)
+    }
+
+    fn scan_repos(&self, root: &Path, depth: u8, submodules: bool) -> Vec<PathBuf> {
+        crate::git::scan_repos(root, depth, submodules)
+    }
+
+    fn choose_formatters(&self, path: &Path, root: &Path, setting: crate::config::Formatter, lsp_can_format: bool) -> Vec<crate::format::Formatter> {
+        crate::format::choose(path, root, setting, lsp_can_format)
+    }
+
+    fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String> {
+        crate::project_search::search_project(root, opts, cancel)
     }
 }
 

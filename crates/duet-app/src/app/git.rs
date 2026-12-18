@@ -6,6 +6,7 @@ use super::{ConfirmAction, CopaneApp, Focus, Modal, NoticeKind};
 use crate::editor_view::{Decorations, Peek};
 use crate::style::{self, c};
 use duet_core::buffers::BufferId;
+use duet_core::pfs::Fs;
 use duet_core::diff::{Hunk, apply_hunk, hunk_at, hunks, revert_hunk};
 use duet_core::git::{
     BlameLine, Branch, BranchInfo, GitRepo, HunkMode, LineChange, LogEntry, NOT_COMMITTED, StatusEntry, ago, describe_blame, diff_hunks, line_changes, mark_for, mark_rank,
@@ -114,21 +115,21 @@ pub struct GitState {
     pub panel: Panel,
     /// The git change peek (Alt+H).
     pub peek: Option<BufferId>,
-    /// No git for this project (its files are on a server).
-    pub off: bool,
+    /// The project's files, and the machine git runs on.
+    fs: Fs,
 }
 
 impl GitState {
-    /// `on`: false for a project whose files aren't on this machine (git runs here).
-    pub fn new(root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool, on: bool) -> Self {
+    /// Git runs where `fs` is: on this machine, or on the server.
+    pub fn new(fs: &Fs, root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
         let (tx, rx) = channel();
-        let repo = if on { GitRepo::discover(root) } else { None };
+        let repo = GitRepo::discover(fs, root);
         let mut g = Self {
             repos: repo.iter().cloned().collect(),
             main: repo.clone(),
             repo_info: HashMap::new(),
             root: root.to_path_buf(),
-            off: !on,
+            fs: fs.clone(),
             scan: (scan_depth, submodules),
             last_scan: None,
             history_wanted: None,
@@ -163,18 +164,15 @@ impl GitState {
     /// Look for repositories in the project's folders (at most every 5 s), and for the project's
     /// own one while it has none.
     fn rescan(&mut self) {
-        if self.off {
-            return;
-        }
         let find_main = self.main.is_none();
         if (self.scan.0 == 0 && !find_main) || self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
         self.last_scan = Some(Instant::now());
-        let (root, (depth, sub), tx, ctx) = (self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
+        let (fs, root, (depth, sub), tx, ctx) = (self.fs.clone(), self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let main = if find_main { GitRepo::discover(&root) } else { None };
-            let _ = tx.send(Msg::Repos(main, duet_core::git::scan_repos(&root, depth, sub)));
+            let main = if find_main { GitRepo::discover(&fs, &root) } else { None };
+            let _ = tx.send(Msg::Repos(main, fs.scan_repos(&root, depth, sub)));
             ctx.request_repaint();
         });
     }
@@ -380,7 +378,7 @@ impl CopaneApp {
                 let mut repos: Vec<GitRepo> = self.git.main.iter().cloned().collect();
                 for top in found {
                     if !repos.iter().any(|r| r.top == top) {
-                        repos.push(GitRepo { top });
+                        repos.push(GitRepo { top, fs: self.git.fs.clone() });
                     }
                 }
                 let mut new_tops: Vec<PathBuf> = repos.iter().map(|r| r.top.clone()).collect();
@@ -1154,25 +1152,16 @@ impl CopaneApp {
                 return Msg::CommitMessage(Err("Stage something first".into()));
             }
             let prompt = "Write a git commit message for the staged diff on stdin. First line: imperative summary under 72 characters. Then a blank line and a few short lines only if the change needs explaining. Output only the message, no quotes or code fences.";
-            let out = std::process::Command::new(&cmd)
-                .args(["-p", prompt])
-                .current_dir(&r.top)
-                .env_remove("CLAUDECODE")
-                .env_remove("CLAUDE_CODE_ENTRYPOINT")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .and_then(|mut ch| {
-                    use std::io::Write;
-                    if let Some(mut si) = ch.stdin.take() {
-                        let _ = si.write_all(diff.as_bytes());
-                    }
-                    ch.wait_with_output()
-                });
+            // Where the repository is: here, or on the server (its claude, its sign-in, its PATH).
+            let mut spec = duet_core::pfs::RunSpec::new(cmd.as_str(), &["-p", prompt], &r.top);
+            spec.env_remove = vec!["CLAUDECODE".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
+            spec.stdin = Some(diff);
+            spec.timeout_ms = Some(180_000);
+            spec.login_path = true;
+            let out = r.fs.run(&spec);
             match out {
-                Ok(o) if o.status.success() => {
-                    let msg = String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("```").trim_end_matches("```").trim().to_string();
+                Ok(o) if o.ok() => {
+                    let msg = o.stdout.trim().trim_start_matches("```").trim_end_matches("```").trim().to_string();
                     Msg::CommitMessage(if msg.is_empty() { Err("The AI did not return a message".into()) } else { Ok(msg) })
                 }
                 Ok(_) => Msg::CommitMessage(Err("The AI did not return a message".into())),

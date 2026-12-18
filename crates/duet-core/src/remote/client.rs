@@ -1,7 +1,7 @@
 //! Duet's side of a connection to `duet-remote`, and the [`RemoteFs`] built on it.
 
 use super::proto::{self, Event, Hello, Req, Request, Response, WireEntry, WireMeta, WireWalk};
-use crate::pfs::{Entry, Meta, ProjectFs, WalkResult, Wake, Watch};
+use crate::pfs::{Entry, Meta, ProjectFs, RunOutput, RunSpec, WalkResult, Wake, Watch};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -300,6 +300,22 @@ impl ProjectFs for RemoteFs {
     fn connected(&self) -> bool {
         self.conn.is_alive()
     }
+
+    fn run(&self, spec: &RunSpec) -> io::Result<RunOutput> {
+        self.conn.call_as(Req::Run { spec: spec.clone() })
+    }
+
+    fn scan_repos(&self, root: &Path, depth: u8, submodules: bool) -> Vec<PathBuf> {
+        self.conn.call_as(Req::ScanRepos { root: root.into(), depth, submodules }).unwrap_or_default()
+    }
+
+    fn choose_formatters(&self, path: &Path, root: &Path, setting: crate::config::Formatter, lsp: bool) -> Vec<crate::format::Formatter> {
+        self.conn.call_as(Req::ChooseFormatters { path: path.into(), root: root.into(), setting, lsp }).unwrap_or_default()
+    }
+
+    fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, _cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String> {
+        self.conn.call_as(Req::Search { root: root.into(), opts: opts.clone() }).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -383,6 +399,47 @@ mod tests {
         std::fs::write(root.join("src/c.rs"), "x").unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert!(fs.conn().watches.lock().unwrap().is_empty());
+    }
+
+    /// Git, search, the repository scan and formatters run on the server's side.
+    #[test]
+    fn git_search_and_formatters_over_the_connection() {
+        use crate::git::GitRepo;
+        use crate::pfs::Fs;
+        use crate::project_search::{SearchOptions, replace_in_files};
+        let d = crate::git::tests::repo(&[("a.txt", "one\ntwo\n"), ("web/package.json", "{\"prettier\": {}}\n")]);
+        let root = d.path().canonicalize().unwrap();
+        crate::git::tests::git(&root.join("web"), &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
+        let fs: Fs = Arc::new(connect());
+
+        let repo = GitRepo::discover(&fs, &root).expect("a repository over the connection");
+        assert_eq!(repo.top, root);
+        let (branch, entries) = repo.status().unwrap();
+        assert!(branch.is_some());
+        assert!(entries.iter().any(|e| e.rel == "a.txt" && e.y == 'M'), "{entries:?}");
+        assert!(repo.diff(&root.join("a.txt"), false, false).contains("+TWO"));
+        repo.stage(&[root.join("a.txt")]).unwrap();
+        repo.commit("Shout two", false).unwrap();
+        assert_eq!(repo.last_message(), "Shout two");
+        assert_eq!(repo.head_text(&root.join("a.txt")).as_deref(), Some("one\nTWO\n"));
+        assert_eq!(fs.scan_repos(&root, 2, false), vec![root.join("web")]);
+
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let opts = SearchOptions { query: "TWO".into(), ..Default::default() };
+        let found = fs.search(&root, &opts, &never).unwrap();
+        assert_eq!(found.total_matches, 1);
+        assert_eq!(found.files[0].rel, "a.txt");
+        let rep = replace_in_files(fs.as_ref(), &found.files, &opts, "2").unwrap();
+        assert_eq!(rep.replacements, 1, "the stamp from the server's search matches");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n2\n");
+
+        let chain = fs.choose_formatters(&root.join("web/x.md"), &root, crate::config::Formatter::Auto, false);
+        assert!(!chain.is_empty());
+        let r = fs.run(&crate::pfs::RunSpec { stdin: Some("hi".into()), login_path: true, ..crate::pfs::RunSpec::new("cat", &[], &root) }).unwrap();
+        assert_eq!((r.code, r.stdout.as_str()), (Some(0), "hi"));
+        let missing = fs.run(&crate::pfs::RunSpec::new("no-such-tool-here", &[], &root)).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "bun fmt treats a missing tool as no formatter");
     }
 
     /// The tree and the editor's buffers work on a server's folder as on a local one.

@@ -176,7 +176,7 @@ impl AiPane {
     pub fn new(fs: duet_core::pfs::Fs, root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
-        let repo = if fs.is_local() { duet_core::git::GitRepo::discover(&root) } else { None };
+        let repo = duet_core::git::GitRepo::discover(&fs, &root);
         Self { sessions: vec![], active: 0, next_id: 1, fs, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 

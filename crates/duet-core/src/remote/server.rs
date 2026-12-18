@@ -25,6 +25,21 @@ struct Server {
     next_watch: AtomicU64,
 }
 
+/// PATH as the user's login shell sets it (nvm, npm, bun): ssh started this helper with the
+/// system's. Asked once, the first time a tool needs it.
+fn login_path() -> Option<&'static String> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let script = format!("{}printf '%s' \"$PATH\"", super::pty::LOGIN_PATH);
+        let mut spec = crate::pfs::RunSpec::new("sh", &["-c", &script], Path::new("/"));
+        spec.timeout_ms = Some(15_000);
+        let out = crate::pfs::run_local(&spec).ok().filter(|o| o.ok())?;
+        let path = out.stdout.trim().to_string();
+        (!path.is_empty()).then_some(path)
+    })
+    .as_ref()
+}
+
 fn send_line(out: &Out, text: &str) {
     let mut o = out.lock().unwrap();
     let _ = writeln!(o, "{text}");
@@ -179,6 +194,21 @@ impl Server {
             Req::Unwatch { watch } => {
                 self.watches.lock().unwrap().remove(&watch);
                 Value::Null
+            }
+            Req::Run { mut spec } => {
+                if spec.login_path
+                    && let Some(path) = login_path()
+                {
+                    spec.env.push(("PATH".into(), path.clone()));
+                }
+                to_json(serde_json::to_value(fs.run(&spec)?))?
+            }
+            Req::ChooseFormatters { path, root, setting, lsp } => to_json(serde_json::to_value(fs.choose_formatters(&path, &root, setting, lsp)))?,
+            Req::ScanRepos { root, depth, submodules } => to_json(serde_json::to_value(fs.scan_repos(&root, depth, submodules)))?,
+            Req::Search { root, opts } => {
+                let never = std::sync::atomic::AtomicBool::new(false);
+                let r = fs.search(&root, &opts, &never).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                to_json(serde_json::to_value(r))?
             }
         })
     }

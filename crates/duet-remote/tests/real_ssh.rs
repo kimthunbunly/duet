@@ -40,7 +40,7 @@ fn passphrase_and_host_key_through_askpass() {
     // The shared connection stays: connecting again asks nothing.
     asked.lock().unwrap().clear();
     let t = std::time::Instant::now();
-    let fs = connect(&host, &|_| {}, Some(&prompter)).unwrap();
+    let fs: duet_core::pfs::Fs = std::sync::Arc::new(connect(&host, &|_| {}, Some(&prompter)).unwrap());
     println!("reconnected in {:?}", t.elapsed());
     assert!(asked.lock().unwrap().is_empty(), "nothing asked the second time: {:?}", asked.lock().unwrap());
     assert!(fs.is_dir(&home.join("project")));
@@ -59,6 +59,32 @@ fn passphrase_and_host_key_through_askpass() {
     }
     println!("watch saw {seen:?}");
     assert!(seen.contains(&home.join("project/src/new.rs")));
+
+    // Git, search and tools run on the server.
+    {
+        use duet_core::git::{GitRepo, run_git_on};
+        let fs: duet_core::pfs::Fs = fs.clone();
+        let project = home.join("project");
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "dev"], &["config", "user.email", "dev@example.com"], &["add", "-A"], &["commit", "-qm", "first"]] {
+            let r = run_git_on(fs.as_ref(), &project, args, None);
+            assert!(r.ok, "git {args:?}: {}", r.err);
+        }
+        fs.write(&project.join("src/main.rs"), b"fn main() { println!(\"hi\"); }\n").unwrap();
+        let repo = GitRepo::discover(&fs, &project.join("src")).expect("the server's repository");
+        assert_eq!(repo.top, project);
+        let (branch, entries) = repo.status().unwrap();
+        println!("git on the server: {:?}, {entries:?}", branch.map(|b| b.name));
+        assert!(entries.iter().any(|e| e.rel == "src/main.rs"));
+        assert!(repo.diff(&project.join("src/main.rs"), false, false).contains("+fn main() { println!"));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let found = fs.search(&project, &duet_core::project_search::SearchOptions { query: "println".into(), ..Default::default() }, &never).unwrap();
+        assert_eq!(found.total_matches, 1);
+        let mut spec = duet_core::pfs::RunSpec::new("sh", &["-c", "echo $PATH"], &project);
+        spec.login_path = true;
+        let out = fs.run(&spec).unwrap();
+        println!("login PATH on the server: {}", out.stdout.trim());
+        assert!(out.ok() && !out.stdout.trim().is_empty());
+    }
 
     // Terminals on the server, as the AI pane opens them (ssh -tt on the shared connection).
     use duet_core::remote::pty::{RemoteRun, ssh_command};

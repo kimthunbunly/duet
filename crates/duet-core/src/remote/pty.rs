@@ -17,6 +17,10 @@ pub enum RemoteRun {
     Exec { command: String, args: Vec<String> },
 }
 
+/// sh lines that set PATH as the user's interactive login shell does (.profile, .bashrc, nvm):
+/// commands ssh runs get only the system's. The marker skips whatever the rc files print.
+pub const LOGIN_PATH: &str = "p=$(\"${SHELL:-/bin/sh}\" -ilc 'printf \"\\n_DUET_PATH_=%s\\n\" \"$PATH\"' </dev/null 2>/dev/null | sed -n 's/^_DUET_PATH_=//p' | tail -n 1)\n[ -n \"$p\" ] && PATH=$p && export PATH\n";
+
 /// `s` as one word for sh: single-quoted, with its own single quotes escaped.
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c)) {
@@ -36,10 +40,7 @@ pub fn script(cwd: &Path, run: &RemoteRun) -> String {
             s.push_str("exec \"${SHELL:-/bin/sh}\" -l\n");
         }
         RemoteRun::Exec { command, args } => {
-            // PATH as an interactive login shell sets it (.profile, .bashrc, nvm, ...); the
-            // marker skips whatever the rc files print.
-            s.push_str("p=$(\"${SHELL:-/bin/sh}\" -ilc 'printf \"\\n_DUET_PATH_=%s\\n\" \"$PATH\"' </dev/null 2>/dev/null | sed -n 's/^_DUET_PATH_=//p' | tail -n 1)\n");
-            s.push_str("[ -n \"$p\" ] && PATH=$p && export PATH\n");
+            s.push_str(LOGIN_PATH);
             let cmd = sh_quote(command);
             let words: Vec<String> = std::iter::once(cmd.clone()).chain(args.iter().map(|a| sh_quote(a))).collect();
             s.push_str(&format!("if command -v {cmd} >/dev/null 2>&1; then exec {}; fi\n", words.join(" ")));

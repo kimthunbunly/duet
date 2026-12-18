@@ -31,13 +31,6 @@ impl CopaneApp {
         if self.fmt_job.is_some() {
             return false;
         }
-        // Formatters run on this machine; a server's files are saved as they are.
-        if !self.fs.is_local() {
-            if !quiet {
-                self.notify("Formatting files on a server isn't supported yet", NoticeKind::Info);
-            }
-            return false;
-        }
         let Some(b) = self.buffers.active().filter(|b| b.kind == BufKind::Text) else {
             if !quiet {
                 self.notify(format::NO_FILE_OPEN, NoticeKind::Warn);
@@ -46,7 +39,8 @@ impl CopaneApp {
         };
         let (buf, path, before, version) = (b.id, b.path.clone(), b.text.text(), b.text.version);
         let lsp = self.lsp.mgr.has_server(&path);
-        let steps = format::choose(&path, &self.root, self.config.editor.formatter, lsp).into();
+        // Chosen and run where the files are (the server's Prettier, its bun).
+        let steps = self.fs.choose_formatters(&path, &self.root, self.config.editor.formatter, lsp).into();
         self.fmt_job = Some(FormatJob { buf, path, before, version, steps, current: None, save, quiet, rx: None });
         self.format_next();
         true
@@ -77,9 +71,9 @@ impl CopaneApp {
             }
             Formatter::Prettier(_) | Formatter::BunFmt => {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let (f, path, text, root, ctx) = (step.clone(), job.path.clone(), job.before.clone(), self.root.clone(), self.ctx.clone());
+                let (fs, f, path, text, root, ctx) = (self.fs.clone(), step.clone(), job.path.clone(), job.before.clone(), self.root.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(format::run(&f, &path, &text, &root));
+                    let _ = tx.send(format::run(fs.as_ref(), &f, &path, &text, &root));
                     ctx.request_repaint();
                 });
                 job.rx = Some(rx);

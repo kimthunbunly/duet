@@ -223,8 +223,7 @@ impl CopaneApp {
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let wrap = config.editor.word_wrap;
-        // Git, language servers and formatters run on this machine: not for a server's files
-        // yet (they come to the server in later steps).
+        // Git, search and formatters run where the files are; language servers only here, for now.
         let local = fs.is_local();
         let tree = TreeModel::new(fs.clone(), &root, config.tree.show_ignored);
         let ai = AiPane::new(fs.clone(), root.clone(), config.ai.clone(), ctx.clone());
@@ -236,7 +235,7 @@ impl CopaneApp {
             nav: duet_core::nav::NavHistory::new(),
             fmt_job: None,
             ctx: ctx.clone(),
-            git: git::GitState::new(&root, ctx, config.git.scan_depth, config.git.detect_submodules, local),
+            git: git::GitState::new(&fs, &root, ctx, config.git.scan_depth, config.git.detect_submodules),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&root, &config, ctx, local),
             caret_rect: None,
@@ -735,7 +734,7 @@ impl CopaneApp {
         let old = self.root.clone();
         self.rv.save_now(&old);
         self.rv = review::ReviewState::new(self.fs.clone(), &root, &root);
-        self.git = git::GitState::new(&root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules, true);
+        self.git = git::GitState::new(&self.fs, &root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&root, &self.config, ctx, true);
         self.root = root;

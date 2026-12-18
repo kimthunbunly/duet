@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::git::{GitRepo, Run, first_error, parse_status, run_git, run_git_stdin};
+use crate::git::{GitRepo, Run, first_error, parse_status};
 
 /// Every agent worktree branch starts with this (copane: `copane/`).
 pub const BRANCH_PREFIX: &str = "duet/";
@@ -53,7 +53,7 @@ pub fn next_worktree(repo: &GitRepo, root: &Path, name: &str, start: usize) -> W
     let mut n = start.max(1);
     loop {
         let wt = worktree_for(root, name, n, &repo.top);
-        if !wt.path.join(".git").exists() && !branch_exists(repo, &wt.branch) {
+        if !repo.fs.lexists(&wt.path.join(".git")) && !branch_exists(repo, &wt.branch) {
             return wt;
         }
         n += 1;
@@ -61,7 +61,7 @@ pub fn next_worktree(repo: &GitRepo, root: &Path, name: &str, start: usize) -> W
 }
 
 pub fn branch_exists(repo: &GitRepo, name: &str) -> bool {
-    run_git(&repo.top, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).ok
+    repo.run_in(&repo.top, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).ok
 }
 
 fn done(r: Run) -> Result<(), String> {
@@ -70,7 +70,7 @@ fn done(r: Run) -> Result<(), String> {
 
 /// A new worktree at `path` on a new branch from HEAD (`git worktree add -b`).
 pub fn add_worktree(repo: &GitRepo, path: &Path, branch: &str) -> Result<(), String> {
-    done(run_git(&repo.top, &["worktree", "add", "-b", branch, &path.to_string_lossy(), "HEAD"]))
+    done(repo.run_in(&repo.top, &["worktree", "add", "-b", branch, &path.to_string_lossy(), "HEAD"]))
 }
 
 /// "New <agent> in a git worktree": pick the next free spot from `start` and create it.
@@ -101,12 +101,17 @@ pub fn parse_worktrees(out: &str) -> Vec<Worktree> {
 
 /// The repo's other worktrees (not the main checkout).
 pub fn worktrees(repo: &GitRepo) -> Vec<Worktree> {
-    let r = run_git(&repo.top, &["worktree", "list", "--porcelain"]);
+    let r = repo.run_in(&repo.top, &["worktree", "list", "--porcelain"]);
     if !r.ok {
         return vec![];
     }
-    let top = canon(&repo.top);
-    parse_worktrees(&r.out).into_iter().filter(|w| canon(&w.path) != top).collect()
+    let top = canon_on(repo, &repo.top);
+    parse_worktrees(&r.out).into_iter().filter(|w| canon_on(repo, &w.path) != top).collect()
+}
+
+/// `p` with links resolved, on this machine; a server's paths are compared as git wrote them.
+fn canon_on(repo: &GitRepo, p: &Path) -> PathBuf {
+    if repo.fs.is_local() { canon(p) } else { p.to_path_buf() }
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -126,7 +131,7 @@ pub struct Leftover {
 
 /// Duet's worktrees (branch `duet/…`) whose branch no open tab has, for "Resume <agent> ⎇ <branch>".
 pub fn leftover_worktrees(repo: &GitRepo, root: &Path, open_branches: &[&str]) -> Vec<Leftover> {
-    let rel = canon(root).strip_prefix(canon(&repo.top)).map(Path::to_path_buf).unwrap_or_default();
+    let rel = canon_on(repo, root).strip_prefix(canon_on(repo, &repo.top)).map(Path::to_path_buf).unwrap_or_default();
     worktrees(repo)
         .into_iter()
         .filter_map(|w| {
@@ -188,12 +193,12 @@ pub fn remove_worktree(repo: &GitRepo, path: &Path, force: bool) -> Result<(), S
         args.push("--force");
     }
     args.push(&p);
-    done(run_git(&repo.top, &args))
+    done(repo.run_in(&repo.top, &args))
 }
 
 /// Where `branch` split from the main checkout's HEAD (`git merge-base`).
 pub fn merge_base(repo: &GitRepo, branch: &str) -> Option<String> {
-    let r = run_git(&repo.top, &["merge-base", "HEAD", branch]);
+    let r = repo.run_in(&repo.top, &["merge-base", "HEAD", branch]);
     r.ok.then(|| r.out.trim().to_string())
 }
 
@@ -222,15 +227,15 @@ pub struct WorktreeChange {
     pub status: ChangeStatus,
 }
 
-fn uncommitted(dir: &Path) -> Vec<crate::git::StatusEntry> {
-    let r = run_git(dir, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]);
+fn uncommitted(repo: &GitRepo, dir: &Path) -> Vec<crate::git::StatusEntry> {
+    let r = repo.run_in(dir, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]);
     if r.ok { parse_status(&r.out, dir).1 } else { vec![] }
 }
 
 /// Every file changed in `worktree` since `base`, committed or not, untracked files included;
 /// sorted by path.
-pub fn changes_since(worktree: &Path, base: &str) -> Vec<WorktreeChange> {
-    let r = run_git(worktree, &["diff", "--name-status", "--no-renames", "-z", base]);
+pub fn changes_since(repo: &GitRepo, worktree: &Path, base: &str) -> Vec<WorktreeChange> {
+    let r = repo.run_in(worktree, &["diff", "--name-status", "--no-renames", "-z", base]);
     let mut out = std::collections::BTreeMap::new();
     if r.ok {
         let mut parts = r.out.split('\0');
@@ -246,7 +251,7 @@ pub fn changes_since(worktree: &Path, base: &str) -> Vec<WorktreeChange> {
             out.insert(rel.to_string(), status);
         }
     }
-    for e in uncommitted(worktree).into_iter().filter(|e| e.untracked) {
+    for e in uncommitted(repo, worktree).into_iter().filter(|e| e.untracked) {
         out.insert(e.rel, ChangeStatus::Added);
     }
     out.into_iter().map(|(rel, status)| WorktreeChange { rel, status }).collect()
@@ -262,13 +267,13 @@ fn strip_header(raw: &str) -> String {
 
 /// The unified diff (from the first `@@`) of one file in `worktree` since `base`; a new,
 /// untracked file shows whole.
-pub fn diff_since(worktree: &Path, base: &str, change: &WorktreeChange) -> String {
-    let untracked = change.status == ChangeStatus::Added && !run_git(worktree, &["ls-files", "--error-unmatch", "--", &change.rel]).ok;
+pub fn diff_since(repo: &GitRepo, worktree: &Path, base: &str, change: &WorktreeChange) -> String {
+    let untracked = change.status == ChangeStatus::Added && !repo.run_in(worktree, &["ls-files", "--error-unmatch", "--", &change.rel]).ok;
     let r = if untracked {
         // git diff can't see it against a commit: compare with nothing (exits 1 on a difference).
-        run_git(worktree, &["diff", "--no-color", "--no-index", "--", "/dev/null", &change.rel])
+        repo.run_in(worktree, &["diff", "--no-color", "--no-index", "--", "/dev/null", &change.rel])
     } else {
-        run_git(worktree, &["diff", "--no-color", "--no-ext-diff", base, "--", &change.rel])
+        repo.run_in(worktree, &["diff", "--no-color", "--no-ext-diff", base, "--", &change.rel])
     };
     strip_header(&r.out)
 }
@@ -283,33 +288,33 @@ pub struct Review {
 /// The merge dialog's data. `Err` is [`msg::no_merge_base`].
 pub fn review(repo: &GitRepo, worktree: &Path, branch: &str) -> Result<Review, String> {
     let base = merge_base(repo, branch).ok_or_else(|| msg::no_merge_base(branch))?;
-    let changes = changes_since(worktree, &base);
+    let changes = changes_since(repo, worktree, &base);
     Ok(Review { base, changes })
 }
 
 /// Every changed file with its diff (for showing them all at once).
-pub fn review_diffs(worktree: &Path, review: &Review) -> Vec<(WorktreeChange, String)> {
-    review.changes.iter().map(|c| (c.clone(), diff_since(worktree, &review.base, c))).collect()
+pub fn review_diffs(repo: &GitRepo, worktree: &Path, review: &Review) -> Vec<(WorktreeChange, String)> {
+    review.changes.iter().map(|c| (c.clone(), diff_since(repo, worktree, &review.base, c))).collect()
 }
 
 /// How many files a worktree agent changed since its branch split off (the tab's "· N").
 pub fn changed_count(repo: &GitRepo, worktree: &Path, branch: &str) -> Option<usize> {
     let base = merge_base(repo, branch)?;
-    Some(changes_since(worktree, &base).len())
+    Some(changes_since(repo, worktree, &base).len())
 }
 
 /// How many uncommitted files (untracked included) a checkout has.
-pub fn uncommitted_count(dir: &Path) -> usize {
-    uncommitted(dir).len()
+pub fn uncommitted_count(repo: &GitRepo, dir: &Path) -> usize {
+    uncommitted(repo, dir).len()
 }
 
 /// Commit everything in a (work)tree, untracked files too. Nothing to commit is not an error.
-pub fn commit_all(dir: &Path, message: &str) -> Result<(), String> {
-    if uncommitted(dir).is_empty() {
+pub fn commit_all(repo: &GitRepo, dir: &Path, message: &str) -> Result<(), String> {
+    if uncommitted(repo, dir).is_empty() {
         return Ok(());
     }
-    done(run_git(dir, &["add", "-A"]))?;
-    done(run_git_stdin(dir, &["commit", "-q", "-F", "-"], Some(message)))
+    done(repo.run_in(dir, &["add", "-A"]))?;
+    done(repo.run_in_stdin(dir, &["commit", "-q", "-F", "-"], Some(message)))
 }
 
 /// The files git lists (tab-indented) under "…would be overwritten by merge:".
@@ -364,11 +369,11 @@ impl MergeError {
 /// Merge a branch into the main checkout's current branch: always a merge commit
 /// (`git merge --no-ff --no-edit`). Conflicts are left in the files.
 pub fn merge_branch(repo: &GitRepo, branch: &str) -> Result<Merged, MergeError> {
-    let r = run_git(&repo.top, &["merge", "--no-ff", "--no-edit", branch]);
+    let r = repo.run_in(&repo.top, &["merge", "--no-ff", "--no-edit", branch]);
     if r.ok {
         return Ok(Merged::Clean);
     }
-    let conflicts = uncommitted(&repo.top).iter().filter(|e| e.conflict).count();
+    let conflicts = uncommitted(repo, &repo.top).iter().filter(|e| e.conflict).count();
     if conflicts > 0 {
         return Ok(Merged::Conflicts(conflicts));
     }
@@ -383,14 +388,14 @@ pub fn merge_branch(repo: &GitRepo, branch: &str) -> Result<Merged, MergeError> 
 /// Merge (m): commit the agent's leftover work in its worktree ("Work from <agent>"), then merge
 /// its branch into the main checkout. Stop the agent's CLI first, so it doesn't write meanwhile.
 pub fn merge_agent(repo: &GitRepo, worktree: &Path, agent: &str, branch: &str) -> Result<Merged, MergeError> {
-    commit_all(worktree, &msg::agent_commit_message(agent)).map_err(MergeError::AgentCommit)?;
+    commit_all(repo, worktree, &msg::agent_commit_message(agent)).map_err(MergeError::AgentCommit)?;
     merge_branch(repo, branch)
 }
 
 /// Commit mine & merge (c), after [`MergeError::Blocked`]: commit everything uncommitted in the
 /// main checkout ("Your work before merging <branch>"), then [`merge_agent`] again.
 pub fn commit_mine_and_merge(repo: &GitRepo, worktree: &Path, agent: &str, branch: &str) -> Result<Merged, MergeError> {
-    commit_all(&repo.top, &msg::mine_commit_message(branch)).map_err(MergeError::MineCommit)?;
+    commit_all(repo, &repo.top, &msg::mine_commit_message(branch)).map_err(MergeError::MineCommit)?;
     merge_agent(repo, worktree, agent, branch)
 }
 
@@ -569,12 +574,12 @@ mod tests {
         git(&app, &["config", "commit.gpgsign", "false"]);
         git(&app, &["add", "-A"]);
         git(&app, &["commit", "-qm", "init"]);
-        let repo = GitRepo::discover(&app).unwrap();
+        let repo = GitRepo::discover(&crate::pfs::local(), &app).unwrap();
         (d, repo)
     }
 
     fn out(dir: &Path, args: &[&str]) -> String {
-        run_git(dir, args).out
+        crate::git::run_git(dir, args).out
     }
 
     /// An agent worktree with a committed edit (a.txt), an uncommitted one (b.txt) and a new file.
@@ -656,7 +661,7 @@ mod tests {
         let rv = review(&repo, &wt.path, &wt.branch).unwrap();
         let rows: Vec<String> = rv.changes.iter().map(|c| format!("{} {}", c.status.letter(), c.rel)).collect();
         assert_eq!(rows, ["M a.txt", "M b.txt", "A new.txt"]);
-        let diffs = review_diffs(&wt.path, &rv);
+        let diffs = review_diffs(&repo, &wt.path, &rv);
         assert!(diffs[0].1.starts_with("@@") && diffs[0].1.contains("+a by agent"));
         assert!(diffs[1].1.contains("-b\n+b by agent"));
         assert!(diffs[2].1.starts_with("@@") && diffs[2].1.contains("+new"));
@@ -684,7 +689,7 @@ mod tests {
         assert_eq!(files, &["b.txt"]);
         assert!(err.message().starts_with("Not merged: your uncommitted changes to b.txt would be overwritten."));
         assert_eq!(std::fs::read_to_string(repo.top.join("b.txt")).unwrap(), "b mine\n");
-        assert_eq!(uncommitted_count(&repo.top), 1);
+        assert_eq!(uncommitted_count(&repo, &repo.top), 1);
         assert_eq!(msg::commit_mine_confirm(1, &wt.branch), "Commit all 1 uncommitted file in your project (\"Your work before merging duet/second-1\"), then merge? (y/n)");
 
         // Both sides changed b.txt: committed, then merged with a conflict.
