@@ -132,6 +132,8 @@ pub struct AiPane {
     next_id: u64,
     /// Where the project's files are.
     fs: duet_core::pfs::Fs,
+    /// A server's project: dev server ports forwarded here, for its localhost links.
+    forwards: Option<duet_core::remote::ports::Forwards>,
     root: PathBuf,
     config: AiConfig,
     services: Option<Vec<Service>>,
@@ -177,7 +179,8 @@ impl AiPane {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
         let repo = duet_core::git::GitRepo::discover(&fs, &root);
-        Self { sessions: vec![], active: 0, next_id: 1, fs, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
+        let forwards = fs.host().map(duet_core::remote::ports::Forwards::new);
+        Self { sessions: vec![], active: 0, next_id: 1, fs, forwards, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -807,8 +810,18 @@ impl AiPane {
                     match ai::link_at(&line, pt.column.0, &s.cwd) {
                         Some(TerminalLink::File { path, line, col }) => out.open_file = Some((path, line, col)),
                         Some(TerminalLink::Url(url)) => {
-                            open_url(&url);
-                            out.notice = Some((format!("Opening {url}"), false));
+                            // On a server, its localhost is reached through a forwarded port.
+                            out.notice = Some(match self.forwards.as_ref().map(|f| f.open_here(&url)) {
+                                None => {
+                                    open_url(&url);
+                                    (format!("Opening {url}"), false)
+                                }
+                                Some(Ok(here)) => {
+                                    open_url(&here);
+                                    if here == url { (format!("Opening {url}"), false) } else { (format!("Opening {url} as {here} (forwarded from the server)"), false) }
+                                }
+                                Some(Err(e)) => (format!("Couldn't forward {url} from the server: {e}"), true),
+                            });
                         }
                         None => {}
                     }

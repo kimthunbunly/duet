@@ -3,6 +3,7 @@
 
 pub mod askpass;
 pub mod client;
+pub mod ports;
 pub mod proto;
 pub mod pty;
 pub mod server;

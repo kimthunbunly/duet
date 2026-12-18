@@ -116,6 +116,23 @@ fn passphrase_and_host_key_through_askpass() {
         println!("symbols from the server's pylsp: {names:?}");
         assert!(names.contains(&"greet".to_string()) && names.contains(&"Box".to_string()), "{names:?}");
         mgr.shutdown();
+
+        // A dev server on the server's localhost, opened here through a forwarded port.
+        let mut serve = duet_core::pfs::RunSpec::new("sh", &["-c", "nohup python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 & sleep 1"], &home.join("project"));
+        serve.timeout_ms = Some(5000);
+        fs.run(&serve).unwrap();
+        let forwards = duet_core::remote::ports::Forwards::new(&host);
+        let here = forwards.open_here("http://127.0.0.1:8765/src/").unwrap_or_else(|e| panic!("forward: {e}"));
+        println!("server's http://127.0.0.1:8765/src/ opens here as {here}");
+        let port: u16 = here.trim_start_matches("http://localhost:").split('/').next().unwrap().parse().unwrap();
+        use std::io::{Read, Write};
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.write_all(b"GET /src/ HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut page = String::new();
+        tcp.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.0 200") && page.contains("main.rs"), "{page}");
+        drop(forwards);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the forward is undone");
     }
 
     // Terminals on the server, as the AI pane opens them (ssh -tt on the shared connection).
