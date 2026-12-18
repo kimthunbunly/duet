@@ -129,6 +129,7 @@ impl eframe::App for Shell {
                     self.open(&ctx, root);
                 }
                 Some(welcome::WelcomeAction::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
+                Some(welcome::WelcomeAction::OpenRemoteAt { host, root }) => self.remote = Some(remote_dialog::RemoteDialog::open_at(&host, &root, &ctx)),
                 Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 None => {}
             }
@@ -196,6 +197,10 @@ impl eframe::App for Shell {
             Some(app::ProjectReq::Switch(i)) => self.switch(i),
             Some(app::ProjectReq::Open(root)) => self.open(&ctx, root),
             Some(app::ProjectReq::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
+            Some(app::ProjectReq::OpenRemoteAt(host, root)) => match self.projects.iter().position(|p| p.host() == Some(host.as_str()) && p.root() == root) {
+                Some(i) => self.switch(i),
+                None => self.remote = Some(remote_dialog::RemoteDialog::open_at(&host, &root, &ctx)),
+            },
             Some(app::ProjectReq::Reconnect(host)) => self.remote = Some(remote_dialog::RemoteDialog::reconnect(&host, &ctx)),
             Some(app::ProjectReq::Close(i)) if i < self.projects.len() => {
                 self.switch(i);

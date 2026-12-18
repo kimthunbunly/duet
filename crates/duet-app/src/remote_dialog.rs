@@ -92,20 +92,40 @@ pub struct RemoteDialog {
     query: String,
     sel: usize,
     stage: Stage,
-    /// Reconnecting to this host for its open projects (no folder to pick).
-    reconnecting: Option<String>,
+    /// What connecting is for.
+    goal: Goal,
+}
+
+/// What the dialog does once connected.
+#[derive(Clone, PartialEq)]
+enum Goal {
+    /// Pick a folder on the server.
+    Browse,
+    /// Hand the connection to the open projects on that host (theirs was lost).
+    Reconnect,
+    /// Open this folder (a recent one); browse when it's gone.
+    Open(PathBuf),
 }
 
 impl RemoteDialog {
     pub fn new() -> Self {
-        Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None }
+        Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Browse }
+    }
+
+    /// Connect to `host` and open `root` there (a recent project): ssh's questions are asked
+    /// here.
+    pub fn open_at(host: &str, root: &Path, ctx: &egui::Context) -> Self {
+        let mut d = Self::new();
+        d.goal = Goal::Open(root.to_path_buf());
+        d.connect(host.to_string(), ctx);
+        d
     }
 
     /// Connect to `host` again for projects whose connection was lost: ssh's questions are
     /// asked here, as when opening.
     pub fn reconnect(host: &str, ctx: &egui::Context) -> Self {
         let mut d = Self::new();
-        d.reconnecting = Some(host.to_string());
+        d.goal = Goal::Reconnect;
         d.connect(host.to_string(), ctx);
         d
     }
@@ -181,10 +201,12 @@ impl RemoteDialog {
             _ => {}
         }
         if let Some((host, fs)) = browse_with {
-            if self.reconnecting.is_some() {
-                return Some(RemoteAction::Reconnected { host, fs });
+            match self.goal.clone() {
+                Goal::Reconnect => return Some(RemoteAction::Reconnected { host, fs }),
+                Goal::Open(root) if fs.is_dir(&root) => return Some(RemoteAction::Open { host, root, fs: Arc::new(fs) }),
+                // Gone (moved, deleted): pick it again.
+                Goal::Open(_) | Goal::Browse => self.start_browse(host, fs, ctx),
             }
-            self.start_browse(host, fs, ctx);
         } else if let Some(s) = next {
             self.stage = s;
         }
@@ -317,7 +339,7 @@ impl RemoteDialog {
                 });
                 if esc {
                     // The thread finishes on its own; its answer is dropped.
-                    if self.reconnecting.is_some() {
+                    if self.goal != Goal::Browse {
                         return Some(RemoteAction::Close);
                     }
                     self.stage = Stage::Hosts;
@@ -332,10 +354,10 @@ impl RemoteDialog {
                 let mut back = esc;
                 ui.horizontal(|ui| {
                     retry |= ui.button("Try again").clicked();
-                    back |= ui.button(if self.reconnecting.is_some() { "Close" } else { "Back" }).clicked();
+                    back |= ui.button(if self.goal != Goal::Browse { "Close" } else { "Back" }).clicked();
                 });
                 if back {
-                    if self.reconnecting.is_some() {
+                    if self.goal != Goal::Browse {
                         return Some(RemoteAction::Close);
                     }
                     self.stage = Stage::Hosts;
@@ -505,10 +527,48 @@ mod tests {
         egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
     }
 
+    /// A connection to a helper served on a thread here.
+    fn served() -> RemoteFs {
+        let (to_r, to_w) = std::io::pipe().unwrap();
+        let (from_r, from_w) = std::io::pipe().unwrap();
+        std::thread::spawn(move || duet_core::remote::server::serve(std::io::BufReader::new(to_r), from_w, "test"));
+        RemoteFs::new("box", duet_core::remote::Conn::new(from_r, to_w)).unwrap()
+    }
+
+    /// Connected for a recent folder: it opens if it's still there; otherwise it's picked again.
+    #[test]
+    fn a_recent_folder_opens_once_connected() {
+        let ctx = egui::Context::default();
+        let here = std::env::temp_dir().canonicalize().unwrap();
+        for (root, opens) in [(here.clone(), true), (here.join("duet-gone-for-sure"), false)] {
+            let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Open(root.clone()) };
+            let (tx, rx) = channel();
+            tx.send(ConnMsg::Done(Box::new(Ok(served())))).unwrap();
+            d.stage = Stage::Connecting { host: "box".into(), step: Step::Starting, rx, ask: None };
+            match frame(&ctx, &mut d, vec![]) {
+                Some(RemoteAction::Open { host, root: r, .. }) => {
+                    assert!(opens);
+                    assert_eq!((host.as_str(), r), ("box", root));
+                }
+                None => {
+                    assert!(!opens);
+                    assert!(matches!(d.stage, Stage::Browse(_)), "a gone folder is picked again");
+                }
+                _ => panic!("unexpected action"),
+            }
+        }
+        // Reconnecting hands the connection over instead.
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Reconnect };
+        let (tx, rx) = channel();
+        tx.send(ConnMsg::Done(Box::new(Ok(served())))).unwrap();
+        d.stage = Stage::Connecting { host: "box".into(), step: Step::Starting, rx, ask: None };
+        assert!(matches!(frame(&ctx, &mut d, vec![]), Some(RemoteAction::Reconnected { .. })));
+    }
+
     #[test]
     fn a_passphrase_is_typed_into_the_question_and_sent() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Browse };
         let (tx, rx) = channel();
         let (reply_tx, reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();
@@ -532,7 +592,7 @@ mod tests {
     #[test]
     fn a_field_behind_that_grabs_focus_gets_none_of_the_typing() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Browse };
         let (tx, rx) = channel();
         let (reply_tx, _reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();

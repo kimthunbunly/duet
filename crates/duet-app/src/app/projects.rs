@@ -30,6 +30,8 @@ pub enum ProjectReq {
     Open(PathBuf),
     /// Show Open Remote (a folder on a server over SSH).
     OpenRemote,
+    /// Connect to this host and open this folder there (a recent project).
+    OpenRemoteAt(String, PathBuf),
     /// Connect to this host again, asking for a passphrase if ssh needs one.
     Reconnect(String),
     /// Close the tab at this index (the shell asks that project about unsaved work first).
@@ -217,8 +219,9 @@ impl CopaneApp {
 
     /// The welcome page over the editor: pick a folder for this tab, or for a new one.
     pub(super) fn open_recent_page(&mut self, new_tab: bool) {
-        let open: Vec<PathBuf> = if self.project_tabs.is_empty() { vec![self.root.clone()] } else { self.project_tabs.iter().map(|t| t.root.clone()).collect() };
-        let list = duet_core::state::load_recent().into_iter().filter(|r| !open.contains(&r.path)).collect();
+        let open: Vec<(Option<String>, PathBuf)> =
+            if self.project_tabs.is_empty() { vec![(self.fs.host().map(str::to_string), self.root.clone())] } else { self.project_tabs.iter().map(|t| (t.host.clone(), t.root.clone())).collect() };
+        let list = duet_core::state::load_recent().into_iter().filter(|r| !open.contains(&(r.host.clone(), r.path.clone()))).collect();
         self.recent_page = Some(crate::welcome::Welcome::new(list, self.root.clone(), false));
         self.recent_new_tab = new_tab;
     }

@@ -287,9 +287,7 @@ impl CopaneApp {
             }
             Err(_) => None,
         };
-        if local {
-            duet_core::state::record_recent(&app.root);
-        }
+        duet_core::state::record_recent(app.fs.host(), &app.root);
         if let Some(w) = warning {
             app.notify(w, NoticeKind::Warn);
         } else if !unknown.is_empty() {
@@ -745,7 +743,7 @@ impl CopaneApp {
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&self.fs, &root, &self.config, ctx);
         self.root = root;
-        duet_core::state::record_recent(&self.root);
+        duet_core::state::record_recent(None, &self.root);
         self.focus = if self.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };
         self.restore_recovery();
     }
@@ -1646,6 +1644,7 @@ impl CopaneApp {
             Some(crate::welcome::WelcomeAction::Open(p)) if self.recent_new_tab => self.project_req = Some(ProjectReq::Open(p)),
             Some(crate::welcome::WelcomeAction::Open(p)) => self.leave(Leave::Folder(p), ctx),
             Some(crate::welcome::WelcomeAction::OpenRemote) => self.project_req = Some(ProjectReq::OpenRemote),
+            Some(crate::welcome::WelcomeAction::OpenRemoteAt { host, root }) => self.project_req = Some(ProjectReq::OpenRemoteAt(host, root)),
             Some(crate::welcome::WelcomeAction::Quit) => {}
             None => self.recent_page = Some(page),
         }

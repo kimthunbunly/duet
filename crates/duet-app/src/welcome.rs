@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub enum WelcomeAction {
     Open(PathBuf),
+    /// A recent folder on a server: connect, then open it.
+    OpenRemoteAt { host: String, root: PathBuf },
     /// Open Remote: a folder on a server over SSH.
     OpenRemote,
     Quit,
@@ -50,12 +52,22 @@ fn branch_of(dir: &Path) -> Option<String> {
 
 impl Welcome {
     pub fn new(recent: Vec<RecentFolder>, cwd: PathBuf, here: bool) -> Self {
-        let branches = recent.iter().filter_map(|r| Some((r.path.clone(), branch_of(&r.path)?))).collect();
+        // Read from this machine's disk: not for a server's folders.
+        let branches = recent.iter().filter(|r| r.host.is_none()).filter_map(|r| Some((r.path.clone(), branch_of(&r.path)?))).collect();
         Self { recent, branches, cwd, home: dirs::home_dir().unwrap_or_default(), here, sel: 0, top: 0, pending: None }
     }
 
     fn too_big(&self, p: &Path) -> bool {
         p == self.home || p == Path::new("/")
+    }
+
+    /// Open the recent entry `i`.
+    fn open_recent(&mut self, i: usize) -> Option<WelcomeAction> {
+        let r = self.recent.get(i)?.clone();
+        match r.host {
+            Some(host) => Some(WelcomeAction::OpenRemoteAt { host, root: r.path }),
+            None => self.open(r.path),
+        }
     }
 
     fn open(&mut self, p: PathBuf) -> Option<WelcomeAction> {
@@ -81,7 +93,7 @@ impl Welcome {
             return;
         }
         let r = self.recent.remove(i);
-        state::forget_recent(&r.path);
+        state::forget_recent(r.host.as_deref(), &r.path);
         self.sel = i.min(self.recent.len().saturating_sub(1));
     }
 
@@ -136,10 +148,7 @@ impl Welcome {
             } else if pgdn {
                 self.move_to(sel + list_h as isize, list_h);
             } else if enter {
-                act = match self.recent.get(self.sel).map(|r| r.path.clone()) {
-                    Some(p) => self.open(p),
-                    None => self.browse(),
-                };
+                act = if self.recent.is_empty() { self.browse() } else { self.open_recent(self.sel) };
             } else if del {
                 self.forget(self.sel);
             }
@@ -149,9 +158,7 @@ impl Welcome {
                     'r' => act = Some(WelcomeAction::OpenRemote),
                     '.' if self.here => act = self.open_here(),
                     '1'..='9' => {
-                        if let Some(p) = self.recent.get(ch as usize - '1' as usize).map(|r| r.path.clone()) {
-                            act = self.open(p);
-                        }
+                        act = self.open_recent(ch as usize - '1' as usize).or(act);
                     }
                     _ => {}
                 }
@@ -245,7 +252,10 @@ impl Welcome {
             }
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.path.display().to_string());
             p.text(pos2(row.left() + 32.0, cy), Align2::LEFT_CENTER, &name, FontId::proportional(13.5), if on { c(col::TEXT) } else { c(col::TEXT).gamma_multiply(0.9) });
-            let parent = r.path.parent().map(|d| self.label(d)).unwrap_or_default();
+            let parent = match &r.host {
+                Some(h) => format!("{h}:{}", r.path.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+                None => r.path.parent().map(|d| self.label(d)).unwrap_or_default(),
+            };
             let right_edge = row.right() - 34.0;
             let ago = state::ago(r.opened_at, now);
             let ago_w = p.text(pos2(right_edge, cy), Align2::RIGHT_CENTER, &ago, FontId::proportional(12.0), c(col::DIM)).width();
@@ -274,7 +284,7 @@ impl Welcome {
                 }
             }
             if resp.clicked() {
-                act = self.open(r.path.clone());
+                act = self.open_recent(i);
             }
         }
         if let Some(i) = forget {
