@@ -23,7 +23,7 @@ const LEAD_CHARS: usize = 80;
 /// Files are skipped as binary when this prefix holds a NUL byte.
 const BINARY_SNIFF: usize = 8 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchOptions {
     pub query: String,
     /// The query is a regex (else literal text).
@@ -58,7 +58,7 @@ impl Default for SearchOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LineMatch {
     /// 0-based line.
     pub line: usize,
@@ -71,14 +71,14 @@ pub struct LineMatch {
 }
 
 /// What a file looked like when it was searched; `replace_in_files` skips it if it changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     pub len: u64,
     pub mtime: Option<SystemTime>,
     pub hash: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileMatches {
     pub path: PathBuf,
     /// Root-relative, forward slashes.
@@ -93,7 +93,7 @@ impl FileMatches {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchResults {
     /// Sorted by `rel`.
     pub files: Vec<FileMatches>,
@@ -220,11 +220,6 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
-}
-
-fn stamp_of(path: &Path, bytes: &[u8]) -> FileStamp {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    FileStamp { len: bytes.len() as u64, mtime, hash: hash_bytes(bytes) }
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
@@ -501,18 +496,19 @@ pub fn parse_globs(field: &str) -> (Vec<String>, Vec<String>) {
 /// lines is replaced, re-matched against the current file. A file whose length, mtime or content
 /// hash differs from its `stamp` is skipped (listed in `skipped`); so is one that can't be read.
 /// Write failures abort with an error naming the file (earlier files stay rewritten).
-pub fn replace_in_files(files: &[FileMatches], opts: &SearchOptions, replacement: &str) -> Result<ReplaceReport, String> {
+pub fn replace_in_files(fs: &dyn crate::pfs::ProjectFs, files: &[FileMatches], opts: &SearchOptions, replacement: &str) -> Result<ReplaceReport, String> {
     let m = Matcher::new(opts)?;
     let mut report = ReplaceReport::default();
     for f in files {
         if f.matches.is_empty() {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&f.path) else {
+        let Ok(bytes) = fs.read(&f.path) else {
             report.skipped.push(f.path.clone());
             continue;
         };
-        if stamp_of(&f.path, &bytes) != f.stamp {
+        let mtime = fs.stat(&f.path).ok().and_then(|m| m.mtime);
+        if (FileStamp { len: bytes.len() as u64, mtime, hash: hash_bytes(&bytes) }) != f.stamp {
             report.skipped.push(f.path.clone());
             continue;
         }
@@ -526,7 +522,7 @@ pub fn replace_in_files(files: &[FileMatches], opts: &SearchOptions, replacement
             continue;
         }
         // In place (not temp + rename) to keep the file's permissions and inode, as `fileio`.
-        std::fs::write(&f.path, new.as_bytes()).map_err(|e| format!("{}: {e}", f.rel))?;
+        fs.write(&f.path, new.as_bytes()).map_err(|e| format!("{}: {e}", f.rel))?;
         report.files += 1;
         report.replacements += n;
     }
@@ -729,7 +725,7 @@ mod tests {
         let o = SearchOptions { regex: true, ..opts(r"foo (\d)") };
         let r = run(&d, &o);
         assert_eq!(rels(&r), ["a.txt"]);
-        let rep = replace_in_files(&r.files, &o, "baz-$1").unwrap();
+        let rep = replace_in_files(&crate::pfs::LocalFs, &r.files, &o, "baz-$1").unwrap();
         assert_eq!((rep.files, rep.replacements), (1, 2));
         assert_eq!(d.read("a.txt"), "baz-1\r\nbar\r\nbaz-2\r\n");
 
@@ -740,7 +736,7 @@ mod tests {
         assert_eq!(r.files[0].matches[0].col, 0, "BOM is not a column");
         r.files.truncate(1);
         r.files[0].matches.truncate(1);
-        let rep = replace_in_files(&r.files, &o, "qux").unwrap();
+        let rep = replace_in_files(&crate::pfs::LocalFs, &r.files, &o, "qux").unwrap();
         assert_eq!((rep.files, rep.replacements), (1, 1));
         assert_eq!(d.read("b.txt"), "\u{feff}qux\nfoo\n");
         assert_eq!(d.read("c.txt"), "foo\n");
@@ -754,7 +750,7 @@ mod tests {
         let o = opts("foo");
         let r = run(&d, &o);
         d.write("a.txt", "foo changed\n");
-        let rep = replace_in_files(&r.files, &o, "bar").unwrap();
+        let rep = replace_in_files(&crate::pfs::LocalFs, &r.files, &o, "bar").unwrap();
         assert_eq!((rep.files, rep.replacements), (1, 1));
         assert_eq!(rep.skipped, vec![d.0.join("a.txt")]);
         assert_eq!(d.read("a.txt"), "foo changed\n");

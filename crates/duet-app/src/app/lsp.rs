@@ -91,10 +91,13 @@ pub struct LspState {
 }
 
 impl LspState {
-    pub fn new(root: &Path, config: &duet_core::config::Config, ctx: &egui::Context) -> Self {
+    /// `on`: false for a project whose files aren't on this machine (servers run here).
+    /// Language servers run where the files are: here, or on the server over ssh.
+    pub fn new(fs: &duet_core::pfs::Fs, root: &Path, config: &duet_core::config::Config, ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
+        let wake = move || ctx.request_repaint();
         Self {
-            mgr: LspManager::new(root, config.lsp.clone(), move || ctx.request_repaint()),
+            mgr: if fs.is_local() { LspManager::new(root, config.lsp.clone(), wake) } else { LspManager::new_remote(fs.clone(), root, config.lsp.clone(), wake) },
             synced: HashMap::new(),
             pending: HashMap::new(),
             completion: None,

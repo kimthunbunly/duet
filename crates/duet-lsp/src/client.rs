@@ -276,9 +276,20 @@ pub(crate) fn spawn(
         .command
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command"))?;
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(&spec.root)
+    // A server's project: ssh runs it there (see `remote`).
+    let mut cmd = match &spec.launch {
+        Some(l) => {
+            let mut cmd = Command::new(&l.program);
+            cmd.args(&l.args).current_dir(&l.cwd);
+            cmd
+        }
+        None => {
+            let mut cmd = Command::new(program);
+            cmd.args(args).current_dir(&spec.root);
+            cmd
+        }
+    };
+    cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -324,7 +335,8 @@ pub(crate) fn spawn(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "workspace".into());
     let mut params = json!({
-        "processId": std::process::id(),
+        // Our pid means nothing on a server: a server that watches its parent would exit.
+        "processId": if spec.launch.is_some() { Value::Null } else { json!(std::process::id()) },
         "clientInfo": { "name": "duet" },
         "rootUri": root_uri,
         "rootPath": spec.root,

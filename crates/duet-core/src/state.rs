@@ -63,6 +63,15 @@ pub struct RecentFolder {
     /// Milliseconds since the epoch.
     #[serde(rename = "openedAt")]
     pub opened_at: u64,
+    /// The ssh host for a folder on a server (`path` is the server's); None: this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl RecentFolder {
+    fn is(&self, host: Option<&str>, path: &Path) -> bool {
+        self.host.as_deref() == host && self.path == path
+    }
 }
 
 pub fn recent_path() -> PathBuf {
@@ -82,33 +91,34 @@ fn write_recent(list: &[RecentFolder], file: &Path) {
     }
 }
 
-/// The recent folders that still exist, newest first.
+/// The recent folders that still exist (a server's are kept: checking needs a connection),
+/// newest first.
 pub fn load_recent_from(file: &Path) -> Vec<RecentFolder> {
-    read_recent(file).into_iter().filter(|r| r.path.is_dir()).collect()
+    read_recent(file).into_iter().filter(|r| r.host.is_some() || r.path.is_dir()).collect()
 }
 
 pub fn load_recent() -> Vec<RecentFolder> {
     load_recent_from(&recent_path())
 }
 
-/// A folder was opened: it moves to the top.
-pub fn record_recent_in(path: &Path, file: &Path, now: u64) {
-    let mut list: Vec<RecentFolder> = read_recent(file).into_iter().filter(|r| r.path != path).collect();
-    list.insert(0, RecentFolder { path: path.to_path_buf(), opened_at: now });
+/// A folder was opened (on `host`, or here): it moves to the top.
+pub fn record_recent_in(host: Option<&str>, path: &Path, file: &Path, now: u64) {
+    let mut list: Vec<RecentFolder> = read_recent(file).into_iter().filter(|r| !r.is(host, path)).collect();
+    list.insert(0, RecentFolder { path: path.to_path_buf(), opened_at: now, host: host.map(str::to_string) });
     write_recent(&list, file);
 }
 
-pub fn record_recent(path: &Path) {
-    record_recent_in(path, &recent_path(), now_ms());
+pub fn record_recent(host: Option<&str>, path: &Path) {
+    record_recent_in(host, path, &recent_path(), now_ms());
 }
 
-pub fn forget_recent_in(path: &Path, file: &Path) {
-    let list: Vec<RecentFolder> = read_recent(file).into_iter().filter(|r| r.path != path).collect();
+pub fn forget_recent_in(host: Option<&str>, path: &Path, file: &Path) {
+    let list: Vec<RecentFolder> = read_recent(file).into_iter().filter(|r| !r.is(host, path)).collect();
     write_recent(&list, file);
 }
 
-pub fn forget_recent(path: &Path) {
-    forget_recent_in(path, &recent_path());
+pub fn forget_recent(host: Option<&str>, path: &Path) {
+    forget_recent_in(host, path, &recent_path());
 }
 
 /// "just now", "5m ago", "3h ago", "2d ago", "3w ago", "4mo ago" (copane's `ago`, rounded).
@@ -346,21 +356,32 @@ mod tests {
         let b = d.join("b");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        record_recent_in(&a, &file, 1);
-        record_recent_in(&b, &file, 2);
-        record_recent_in(&a, &file, 3);
+        record_recent_in(None, &a, &file, 1);
+        record_recent_in(None, &b, &file, 2);
+        record_recent_in(None, &a, &file, 3);
         let list = load_recent_from(&file);
         assert_eq!(list.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![a.clone(), b.clone()]);
         assert_eq!(list[0].opened_at, 3);
         // Gone folders are left out; forgetting removes.
-        record_recent_in(&d.join("gone"), &file, 4);
+        record_recent_in(None, &d.join("gone"), &file, 4);
         assert_eq!(load_recent_from(&file).len(), 2);
-        forget_recent_in(&b, &file);
+        forget_recent_in(None, &b, &file);
         assert_eq!(load_recent_from(&file).len(), 1);
         for i in 0..30 {
-            record_recent_in(&d.join(format!("x{i}")), &file, i);
+            record_recent_in(None, &d.join(format!("x{i}")), &file, i);
         }
         assert_eq!(read_recent(&file).len(), MAX_RECENT);
+        // A server's folder is kept without checking it, and told apart from a local one at
+        // the same path.
+        std::fs::remove_file(&file).unwrap();
+        record_recent_in(None, &a, &file, 1);
+        record_recent_in(Some("box"), &a, &file, 2);
+        record_recent_in(Some("box"), Path::new("/srv/gone-here"), &file, 3);
+        let list = load_recent_from(&file);
+        assert_eq!(list.iter().map(|r| (r.host.as_deref(), r.path.clone())).collect::<Vec<_>>(), vec![(Some("box"), PathBuf::from("/srv/gone-here")), (Some("box"), a.clone()), (None, a.clone())]);
+        forget_recent_in(Some("box"), &a, &file);
+        assert_eq!(load_recent_from(&file).len(), 2);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("\"host\": null"), "local entries are written as before");
         // Broken files and bad entries read as empty.
         std::fs::write(&file, r#"[{"path":"/x"},{"path":"/y","openedAt":1}, 3]"#).unwrap();
         assert_eq!(read_recent(&file).len(), 1);

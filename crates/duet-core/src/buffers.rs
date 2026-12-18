@@ -2,6 +2,7 @@
 //! tab, close / reopen, save, and what to do when the file changes on disk.
 
 use crate::fileio::{Eol, FileError, hash_text, load_file, save_file};
+use crate::pfs::Fs;
 use crate::text::TextBuffer;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -89,6 +90,7 @@ pub enum DiskChange {
 }
 
 pub struct BufferStore {
+    fs: Fs,
     root: PathBuf,
     buffers: Vec<Buffer>,
     active: Option<BufferId>,
@@ -100,8 +102,8 @@ pub struct BufferStore {
 }
 
 impl BufferStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), buffers: vec![], active: None, next_id: 1, closed: vec![], recent: vec![] }
+    pub fn new(fs: Fs, root: impl Into<PathBuf>) -> Self {
+        Self { fs, root: root.into(), buffers: vec![], active: None, next_id: 1, closed: vec![], recent: vec![] }
     }
 
     fn set_active(&mut self, id: Option<BufferId>) {
@@ -203,6 +205,7 @@ impl BufferStore {
     }
 
     pub fn open(&mut self, path: &Path) -> Result<BufferId, FileError> {
+        let fs = self.fs.clone();
         if let Some(source) = preview_source(path) {
             return Ok(self.open_preview(&source));
         }
@@ -212,13 +215,13 @@ impl BufferStore {
             return Ok(id);
         }
         if is_image_path(&abs) {
-            if !abs.exists() {
+            if !fs.exists(&abs) {
                 let rel = abs.strip_prefix(&self.root).map(|p| p.display().to_string()).unwrap_or_else(|_| abs.display().to_string());
                 return Err(FileError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{rel} not found"))));
             }
             return Ok(self.add_blank(abs, BufKind::Image));
         }
-        let loaded = match load_file(&abs) {
+        let loaded = match load_file(fs.as_ref(), &abs) {
             Ok(f) => f,
             Err(FileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => crate::fileio::LoadedFile {
                 text: String::new(),
@@ -312,6 +315,7 @@ impl BufferStore {
     /// since it was read or written (`DiskChanged`: overwrite, compare or cancel is the user's
     /// call) or the editor dropped control characters on load (`ControlChars`).
     pub fn save(&mut self, id: BufferId, force: bool) -> Result<(), FileError> {
+        let fs = self.fs.clone();
         let b = self.by_id(id).ok_or_else(|| FileError::Io(std::io::Error::other("no such buffer")))?;
         if b.kind != BufKind::Text {
             return Ok(());
@@ -326,7 +330,7 @@ impl BufferStore {
         }
         let b = self.by_id_mut(id).ok_or_else(|| FileError::Io(std::io::Error::other("no such buffer")))?;
         let text = b.text.text();
-        let (mtime, hash) = save_file(&b.path, &text, b.eol, b.bom)?;
+        let (mtime, hash) = save_file(fs.as_ref(), &b.path, &text, b.eol, b.bom)?;
         b.disk_text = text;
         b.disk_hash = hash;
         b.disk_mtime = mtime;
@@ -342,12 +346,13 @@ impl BufferStore {
     /// Whether the file changed on disk since the buffer last read or wrote it, without the
     /// watcher telling us. If so the buffer is put in conflict (as a reported change would).
     fn changed_unseen(&mut self, id: BufferId) -> bool {
+        let fs = self.fs.clone();
         let Some(b) = self.by_id_mut(id) else { return false };
-        let Ok(meta) = std::fs::metadata(&b.path) else { return false };
-        if meta.modified().ok() == b.disk_mtime {
+        let Ok(meta) = fs.stat(&b.path) else { return false };
+        if meta.mtime == b.disk_mtime {
             return false;
         }
-        let Ok(loaded) = load_file(&b.path) else { return false };
+        let Ok(loaded) = load_file(fs.as_ref(), &b.path) else { return false };
         if loaded.hash == b.disk_hash {
             b.disk_mtime = loaded.mtime; // touched, not changed
             return false;
@@ -372,8 +377,9 @@ impl BufferStore {
     /// The file at `path` changed on disk (the watcher): reload a clean buffer (undoably), flag a
     /// dirty one as a conflict.
     pub fn handle_disk_change(&mut self, path: &Path) -> DiskChange {
+        let fs = self.fs.clone();
         let Some(b) = self.buffers.iter_mut().find(|b| b.path == path && b.kind == BufKind::Text) else { return DiskChange::None };
-        let loaded = match load_file(path) {
+        let loaded = match load_file(fs.as_ref(), path) {
             Ok(l) => l,
             Err(FileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 b.deleted = true;
@@ -402,8 +408,9 @@ impl BufferStore {
 
     /// Conflict resolution: take what's on disk.
     pub fn use_disk(&mut self, id: BufferId) {
+        let fs = self.fs.clone();
         if let Some(b) = self.by_id_mut(id)
-            && let Ok(l) = load_file(&b.path)
+            && let Ok(l) = load_file(fs.as_ref(), &b.path)
         {
             b.text.set_text(&l.text);
             b.disk_hash = l.hash;
@@ -418,8 +425,9 @@ impl BufferStore {
     /// Conflict resolution: merge the disk's change into the buffer (three-way, from the text
     /// last loaded). False when both changed the same lines.
     pub fn merge_both(&mut self, id: BufferId) -> bool {
+        let fs = self.fs.clone();
         let Some(b) = self.by_id_mut(id) else { return false };
-        let Ok(l) = load_file(&b.path) else { return false };
+        let Ok(l) = load_file(fs.as_ref(), &b.path) else { return false };
         let base = b.conflict_base.clone().unwrap_or_else(|| b.disk_text.clone());
         let Some(merged) = crate::diff::merge_texts(&base, &b.text.text(), &l.text) else { return false };
         b.text.set_text(&merged);
@@ -520,7 +528,7 @@ mod tests {
     #[test]
     fn open_edit_save_and_disk_changes() {
         let d = fixture(&[("a.txt", "one\n"), ("b.txt", "two\n")]);
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(Path::new("a.txt")).unwrap();
         let b = s.open(Path::new("b.txt")).unwrap();
         assert_eq!(s.open(Path::new("a.txt")).unwrap(), a, "same file, same tab");
@@ -550,7 +558,7 @@ mod tests {
     fn save_refuses_to_overwrite_a_change_on_disk() {
         let d = fixture(&[("a.txt", "one\n")]);
         let path = d.path().join("a.txt");
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(Path::new("a.txt")).unwrap();
         s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
 
@@ -574,7 +582,7 @@ mod tests {
     fn keep_mine_then_save_overwrites() {
         let d = fixture(&[("a.txt", "one\n2\n3\n4\ntwo\n")]);
         let path = d.path().join("a.txt");
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(Path::new("a.txt")).unwrap();
         s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -592,7 +600,7 @@ mod tests {
     fn untouched_mtime_or_same_content_saves() {
         let d = fixture(&[("a.txt", "one\n")]);
         let path = d.path().join("a.txt");
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(Path::new("a.txt")).unwrap();
         s.by_id_mut(a).unwrap().text.edit_selections(EditKind::Insert, |_, _| "X".into());
         // Touched (same bytes, new mtime): not a change.
@@ -605,7 +613,7 @@ mod tests {
     #[test]
     fn control_characters_need_a_yes() {
         let d = fixture(&[("a.txt", "a\u{c}b\n")]);
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(Path::new("a.txt")).unwrap();
         if s.by_id(a).unwrap().sanitized {
             assert!(matches!(s.save(a, false), Err(FileError::ControlChars(_))));
@@ -617,7 +625,7 @@ mod tests {
     #[test]
     fn image_and_preview_tabs() {
         let d = fixture(&[("README.md", "# Hi"), ("pic.png", "not really a png")]);
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let img = s.open(&d.path().join("pic.png")).unwrap();
         assert_eq!(s.by_id(img).unwrap().kind, BufKind::Image);
         assert!(s.open(&d.path().join("gone.png")).is_err());
@@ -638,7 +646,7 @@ mod tests {
     #[test]
     fn recent_files_most_recent_first() {
         let d = fixture(&[("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")]);
-        let mut s = BufferStore::new(d.path());
+        let mut s = BufferStore::new(crate::pfs::local(), d.path());
         let a = s.open(&d.path().join("a.txt")).unwrap();
         s.open(&d.path().join("b.txt")).unwrap();
         let c = s.open(&d.path().join("c.txt")).unwrap();

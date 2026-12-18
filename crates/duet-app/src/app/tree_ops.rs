@@ -76,7 +76,7 @@ impl CopaneApp {
     fn target_dir(&self, row: Option<&Path>) -> PathBuf {
         match row {
             None => self.root.clone(),
-            Some(p) if p.is_dir() => p.to_path_buf(),
+            Some(p) if self.fs.is_dir(p) => p.to_path_buf(),
             Some(p) => p.parent().map_or(self.root.clone(), Path::to_path_buf),
         }
     }
@@ -100,7 +100,7 @@ impl CopaneApp {
     pub(super) fn tree_rename(&mut self, path: PathBuf) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.modal = Some(Modal::Prompt {
-            title: if path.is_dir() { "Rename folder" } else { "Rename file" }.into(),
+            title: if self.fs.is_dir(&path) { "Rename folder" } else { "Rename file" }.into(),
             label: format!("New name for {}", self.rel(&path)),
             text: name,
             action: PromptAction::Rename(path),
@@ -111,8 +111,8 @@ impl CopaneApp {
 
     pub(super) fn tree_delete(&mut self, path: PathBuf) {
         let mut body = format!("Permanently delete {}?", self.rel(&path));
-        if path.is_dir() {
-            let n = fileops::count_entries(&path, 10_000);
+        if self.fs.is_dir(&path) {
+            let n = fileops::count_entries(self.fs.as_ref(), &path, 10_000);
             let inside = if n == 0 { "nothing inside (empty)".to_string() } else { format!("{n} item{} inside", if n == 1 { "" } else { "s" }) };
             body = format!("Permanently delete folder {} and {inside}?", self.rel(&path));
         }
@@ -140,7 +140,7 @@ impl CopaneApp {
         self.focus = Focus::Tree;
         let rows: Vec<PathBuf> = self.tree.rows().iter().map(|r| r.entry.path.clone()).collect();
         let i = rows.iter().position(|p| p == path).unwrap_or(0);
-        if let Err(e) = fileops::delete_path(path) {
+        if let Err(e) = fileops::delete_path(self.fs.as_ref(), path) {
             return self.notify(e, NoticeKind::Error);
         }
         self.buffers.path_deleted(path);
@@ -157,7 +157,7 @@ impl CopaneApp {
         let planned = to_dir.join(from.file_name().unwrap_or_default());
         // The tabs move first so the watcher's echo doesn't report them deleted.
         self.buffers.rename_path(from, &planned);
-        match fileops::move_path(from, to_dir) {
+        match fileops::move_path(self.fs.as_ref(), from, to_dir) {
             Ok(to) => {
                 self.tree.renamed(from, &to);
                 self.nav.rename_path(from, &to);
@@ -178,7 +178,7 @@ impl CopaneApp {
         match action {
             PromptAction::NewFile(dir) | PromptAction::NewFolder(dir) => {
                 let folder = matches!(action, PromptAction::NewFolder(_));
-                let path = if folder { fileops::create_folder(dir, text)? } else { fileops::create_file(dir, text)? };
+                let path = if folder { fileops::create_folder(self.fs.as_ref(), dir, text)? } else { fileops::create_file(self.fs.as_ref(), dir, text)? };
                 self.tree.on_fs_changes(std::slice::from_ref(&path));
                 self.tree.reveal(&path);
                 self.forget_file_list();
@@ -197,7 +197,7 @@ impl CopaneApp {
                 }
                 let planned = fileops::rename_target(from, text)?;
                 self.buffers.rename_path(from, &planned);
-                let to = match fileops::rename_path(from, text) {
+                let to = match fileops::rename_path(self.fs.as_ref(), from, text) {
                     Ok(to) => to,
                     Err(e) => {
                         self.buffers.rename_path(&planned, from);
@@ -229,7 +229,7 @@ impl CopaneApp {
             // Renaming "a.ts" selects "a": the cursor goes before the extension.
             let n = text.chars().count();
             let end = match action {
-                PromptAction::Rename(p) if !p.is_dir() => text.rfind('.').filter(|i| *i > 0).map_or(n, |i| text[..i].chars().count()),
+                PromptAction::Rename(p) if !self.fs.is_dir(p) => text.rfind('.').filter(|i| *i > 0).map_or(n, |i| text[..i].chars().count()),
                 _ => n,
             };
             let mut state = out.state;
@@ -258,7 +258,7 @@ impl CopaneApp {
         let mut items = vec![item("New File…", "a", MenuAction::NewFile(row.clone())), item("New Folder…", "⇧A", MenuAction::NewFolder(row.clone()))];
         match &row {
             Some(p) => {
-                let is_dir = p.is_dir();
+                let is_dir = self.fs.is_dir(p);
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let reveal_keys = duet_core::keymap::pretty_keys("alt+shift+r", self.keymap.mac);
                 items.push(item("Rename…", "r", MenuAction::Rename(p.clone())));
@@ -323,13 +323,14 @@ impl CopaneApp {
             MenuAction::NewFolder(row) => self.tree_new(row, true),
             MenuAction::Rename(p) => self.tree_rename(p),
             MenuAction::Delete(p) => self.tree_delete(p),
+            MenuAction::Reveal(_) if !self.fs.is_local() => self.notify("These files are on the server, not on this Mac", NoticeKind::Info),
             MenuAction::Reveal(p) => super::reveal_in_os(&p),
             MenuAction::Copy(text) => {
                 ctx.copy_text(text.clone());
                 self.notify(format!("Copied {text}"), NoticeKind::Info);
             }
             MenuAction::SendToAi(p) => {
-                let slash = if p.is_dir() { "/" } else { "" };
+                let slash = if self.fs.is_dir(&p) { "/" } else { "" };
                 let typed = format!("@{}{slash} ", self.rel(&p));
                 if self.ai.send_to_agent(&typed, None, false) {
                     self.run("focus.ai", ctx);

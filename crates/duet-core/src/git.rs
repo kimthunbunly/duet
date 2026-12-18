@@ -3,14 +3,21 @@
 //! a running git for the index. Every call blocks: the app runs them off the UI thread.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use crate::pfs::{Fs, LocalFs, ProjectFs, RunSpec};
 
-#[derive(Debug, Clone)]
+/// A repository, and the machine it's on: git runs where the project's files are.
+#[derive(Clone)]
 pub struct GitRepo {
     /// The working tree's top folder.
     pub top: PathBuf,
+    pub fs: Fs,
+}
+
+impl std::fmt::Debug for GitRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitRepo").field("top", &self.top).field("host", &self.fs.host()).finish()
+    }
 }
 
 pub struct Run {
@@ -23,30 +30,19 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> Run {
     run_git_stdin(cwd, args, None)
 }
 
-/// A git command with `input` on stdin.
+/// A git command with `input` on stdin, on this machine.
 pub fn run_git_stdin(cwd: &Path, args: &[&str], input: Option<&str>) -> Run {
-    let fail = |e: std::io::Error| Run { ok: false, out: String::new(), err: e.to_string() };
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        // Written on a thread: a big input could fill the pipe while git fills stdout.
-        let text = text.to_string();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(text.as_bytes());
-        });
-    }
-    match child.wait_with_output() {
-        Ok(o) => Run { ok: o.status.success(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() },
-        Err(e) => fail(e),
+    run_git_on(&LocalFs, cwd, args, input)
+}
+
+/// A git command on the machine `fs` is (this one, or a server).
+pub fn run_git_on(fs: &dyn ProjectFs, cwd: &Path, args: &[&str], input: Option<&str>) -> Run {
+    let mut spec = RunSpec::new("git", args, cwd);
+    spec.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    spec.stdin = input.map(str::to_string);
+    match fs.run(&spec) {
+        Ok(o) => Run { ok: o.ok(), out: o.stdout, err: o.stderr },
+        Err(e) => Run { ok: false, out: String::new(), err: e.to_string() },
     }
 }
 
@@ -322,17 +318,37 @@ pub enum HunkMode {
 
 impl GitRepo {
     /// The repository a folder is in, if any.
-    pub fn discover(dir: &Path) -> Option<GitRepo> {
-        let r = run_git(dir, &["rev-parse", "--show-toplevel"]);
+    pub fn discover(fs: &Fs, dir: &Path) -> Option<GitRepo> {
+        let r = run_git_on(fs.as_ref(), dir, &["rev-parse", "--show-toplevel"], None);
         if !r.ok {
             return None;
         }
         let top = PathBuf::from(r.out.trim());
-        Some(GitRepo { top: top.canonicalize().unwrap_or(top) })
+        // git prints the real path; here, match how the project's paths are written.
+        let top = if fs.is_local() { top.canonicalize().unwrap_or(top) } else { top };
+        Some(GitRepo { top, fs: fs.clone() })
+    }
+
+    /// Another working tree (a worktree, a nested repository) on the same machine.
+    pub fn at(&self, top: &Path) -> GitRepo {
+        GitRepo { top: top.to_path_buf(), fs: self.fs.clone() }
     }
 
     fn git(&self, args: &[&str]) -> Run {
-        run_git(&self.top, args)
+        run_git_on(self.fs.as_ref(), &self.top, args, None)
+    }
+
+    fn git_stdin(&self, args: &[&str], input: Option<&str>) -> Run {
+        run_git_on(self.fs.as_ref(), &self.top, args, input)
+    }
+
+    /// A git command in another folder of the same machine (a worktree).
+    pub fn run_in(&self, dir: &Path, args: &[&str]) -> Run {
+        run_git_on(self.fs.as_ref(), dir, args, None)
+    }
+
+    pub fn run_in_stdin(&self, dir: &Path, args: &[&str], input: Option<&str>) -> Run {
+        run_git_on(self.fs.as_ref(), dir, args, input)
     }
 
     fn done(r: Run) -> Result<(), String> {
@@ -414,7 +430,7 @@ impl GitRepo {
         let mut args = vec!["apply"];
         args.extend_from_slice(flags);
         args.extend(["--whitespace=nowarn", "-"]);
-        Self::done(run_git_stdin(&self.top, &args, Some(&patch)))
+        Self::done(self.git_stdin(&args, Some(&patch)))
     }
 
     /// The staged contents of a file.
@@ -427,7 +443,7 @@ impl GitRepo {
     pub fn set_index_text(&self, path: &Path, text: &str) -> Result<(), String> {
         let rel = self.rel(path);
         // --path: run the file's clean filters (autocrlf, eol attributes) as `git add` would.
-        let hash = run_git_stdin(&self.top, &["hash-object", "-w", &format!("--path={rel}"), "--stdin"], Some(text));
+        let hash = self.git_stdin(&["hash-object", "-w", &format!("--path={rel}"), "--stdin"], Some(text));
         if !hash.ok {
             return Err(first_error(&hash.err));
         }
@@ -442,7 +458,7 @@ impl GitRepo {
             args.push("--amend");
         }
         args.extend(["-F", "-"]);
-        Self::done(run_git_stdin(&self.top, &args, Some(message)))?;
+        Self::done(self.git_stdin(&args, Some(message)))?;
         Ok(self.git(&["rev-parse", "--short", "HEAD"]).out.trim().to_string())
     }
 
@@ -454,7 +470,7 @@ impl GitRepo {
     /// Unified diff of one file without its header: staged (index vs HEAD) or unstaged.
     pub fn diff(&self, path: &Path, staged: bool, untracked: bool) -> String {
         if untracked {
-            let Ok(bytes) = std::fs::read(path) else { return String::new() };
+            let Ok(bytes) = self.fs.read(path) else { return String::new() };
             let kb = bytes.len().div_ceil(1024);
             if bytes.len() > 1_000_000 {
                 return format!("New file, {kb} KB: too big to show");
@@ -491,7 +507,7 @@ impl GitRepo {
     /// Discard a file's changes: restore it from HEAD (or the index), or delete it when new.
     pub fn revert(&self, path: &Path, untracked: bool) -> Result<(), String> {
         if untracked {
-            return std::fs::remove_file(path).map_err(|e| e.to_string());
+            return self.fs.remove_file(path).map_err(|e| e.to_string());
         }
         let rel = self.rel(path);
         let r = if self.has_head() { self.git(&["restore", "--staged", "--worktree", "--source=HEAD", "--", &rel]) } else { self.git(&["restore", "--", &rel]) };
@@ -563,7 +579,7 @@ impl GitRepo {
             args.extend(["--contents", "-"]);
         }
         args.extend(["--", &rel]);
-        let r = run_git_stdin(&self.top, &args, contents);
+        let r = self.git_stdin(&args, contents);
         if r.ok { parse_blame(&r.out) } else { vec![] }
     }
 
@@ -726,7 +742,7 @@ pub(crate) mod tests {
     use crate::files::tests::fixture;
 
     pub fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
+        let ok = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "t")
@@ -790,7 +806,7 @@ pub(crate) mod tests {
     #[test]
     fn stage_commit_blame() {
         let d = repo(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
-        let r = GitRepo::discover(d.path()).unwrap();
+        let r = GitRepo::discover(&crate::pfs::local(), d.path()).unwrap();
         let p = d.path().join("a.txt");
         std::fs::write(&p, "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n").unwrap();
         let hs = diff_hunks(&r.diff(&p, false, false));
@@ -820,7 +836,7 @@ pub(crate) mod tests {
     #[test]
     fn snapshot_and_show() {
         let d = repo(&[("a.txt", "one\n")]);
-        let r = GitRepo::discover(d.path()).unwrap();
+        let r = GitRepo::discover(&crate::pfs::local(), d.path()).unwrap();
         std::fs::write(d.path().join("a.txt"), "two\n").unwrap();
         std::fs::write(d.path().join("new.txt"), "n\n").unwrap();
         let sha = r.snapshot().unwrap();

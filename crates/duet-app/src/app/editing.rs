@@ -417,7 +417,7 @@ impl CopaneApp {
 
     pub(super) fn compare_disk(&mut self) {
         let Some(b) = self.buffers.active() else { return };
-        let disk = duet_core::fileio::load_file(&b.path).map(|l| l.text).unwrap_or_default();
+        let disk = duet_core::fileio::load_file(self.fs.as_ref(), &b.path).map(|l| l.text).unwrap_or_default();
         let mine = b.text.text();
         let mut rows = vec![];
         let dl: Vec<&str> = disk.split('\n').collect();

@@ -182,7 +182,7 @@ mod tests {
     fn review_flow() {
         let d = repo(&[("a.txt", "1\n2\n3\n4\n5\n")]);
         let p = d.path().join("a.txt");
-        let mut log = TurnLog::new(d.path());
+        let mut log = TurnLog::new(crate::pfs::local(), d.path());
         log.begin("go");
         std::fs::write(&p, "1\nX\n3\n4\nY\n").unwrap();
         log.file_changed(&p, None);

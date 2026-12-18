@@ -1,6 +1,7 @@
 //! .gitignore matching, directory listing and the project file walk (copane's `files/ignore.ts`
 //! and `files/walk.ts`).
 
+use crate::pfs::Fs;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ pub fn is_hard_excluded(name: &str) -> bool {
 /// Answers "is this path ignored?" honouring every .gitignore from the root down. Each folder's
 /// rules are read once and cached.
 pub struct IgnoreMatcher {
+    fs: Fs,
     root: PathBuf,
     /// The project is the home folder: its hidden entries belong to tools (see `tool_path`).
     is_home: bool,
@@ -23,10 +25,15 @@ pub struct IgnoreMatcher {
 }
 
 impl IgnoreMatcher {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    pub fn new(fs: Fs, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        let is_home = dirs::home_dir().is_some_and(|h| h == root);
-        Self { root, is_home, rules: HashMap::new(), ignored_dirs: HashMap::new() }
+        let is_home = fs.home_dir().is_some_and(|h| h == root);
+        Self { fs, root, is_home, rules: HashMap::new(), ignored_dirs: HashMap::new() }
+    }
+
+    /// The filesystem the project's files are on.
+    pub fn fs(&self) -> &Fs {
+        &self.fs
     }
 
     pub fn root(&self) -> &Path {
@@ -51,12 +58,15 @@ impl IgnoreMatcher {
     fn rules_for(&mut self, dir: &Path) -> Option<&Gitignore> {
         if !self.rules.contains_key(dir) {
             let file = dir.join(".gitignore");
-            let gi = if file.is_file() {
-                let mut b = GitignoreBuilder::new(dir);
-                b.add(&file);
-                b.build().ok()
-            } else {
-                None
+            let gi = match self.fs.read(&file) {
+                Ok(bytes) => {
+                    let mut b = GitignoreBuilder::new(dir);
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        let _ = b.add_line(Some(file.clone()), line);
+                    }
+                    b.build().ok()
+                }
+                Err(_) => None,
             };
             self.rules.insert(dir.to_path_buf(), gi);
         }
@@ -138,22 +148,20 @@ pub struct DirEntry {
 
 /// Sorted, ignore-filtered entries of one folder: folders first, then files.
 pub fn list_dir(dir: &Path, matcher: &mut IgnoreMatcher, with_ignored: bool) -> Vec<DirEntry> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let raw: Vec<_> = rd.filter_map(Result::ok).collect();
-    matcher.note_listing(dir, raw.iter().any(|d| d.file_name() == ".gitignore"));
+    let Ok(raw) = matcher.fs.read_dir(dir) else { return vec![] };
+    matcher.note_listing(dir, raw.iter().any(|d| d.name == ".gitignore"));
     let mut out = Vec::with_capacity(raw.len());
     for d in raw {
-        let name = d.file_name().to_string_lossy().into_owned();
+        let name = d.name;
         if is_hard_excluded(&name) {
             continue;
         }
-        let Ok(ft) = d.file_type() else { continue };
         // Symlinks: a folder when they point at one.
-        let is_dir = ft.is_dir() || (ft.is_symlink() && d.path().is_dir());
-        if !is_dir && !ft.is_file() && !ft.is_symlink() {
+        let is_dir = d.is_dir;
+        if !is_dir && !d.is_file && !d.is_symlink {
             continue;
         }
-        let path = d.path();
+        let path = dir.join(&name);
         let ignored = matcher.is_ignored(&path, is_dir);
         if ignored && !with_ignored {
             continue;
@@ -168,57 +176,11 @@ fn natural_lower(s: &str) -> String {
     s.to_lowercase()
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct WalkResult {
-    /// Root-relative file paths with forward slashes.
-    pub files: Vec<String>,
-    pub truncated: bool,
-}
+pub use crate::pfs::WalkResult;
 
 /// Every non-ignored file under root (ripgrep's walker: .gitignore aware, parallel), capped.
-pub fn walk_files(root: &Path, limit: usize) -> WalkResult {
-    use std::sync::{Arc, Mutex};
-    let files = Arc::new(Mutex::new(Vec::<String>::new()));
-    let is_home = dirs::home_dir().is_some_and(|h| h == root);
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
-        .require_git(false)
-        .parents(false)
-        .filter_entry(move |e| {
-            let name = e.file_name().to_string_lossy();
-            if is_hard_excluded(&name) {
-                return false;
-            }
-            // Home as the project: skip its hidden tool folders.
-            !(is_home && e.depth() == 1 && name.starts_with('.'))
-        })
-        .build_parallel();
-    let root_buf = root.to_path_buf();
-    walker.run(|| {
-        let files = Arc::clone(&files);
-        let root = root_buf.clone();
-        Box::new(move |res| {
-            let Ok(entry) = res else { return ignore::WalkState::Continue };
-            if entry.file_type().is_some_and(|t| t.is_file() || t.is_symlink())
-                && let Ok(rel) = entry.path().strip_prefix(&root)
-            {
-                let mut f = files.lock().unwrap();
-                if f.len() >= limit {
-                    return ignore::WalkState::Quit;
-                }
-                f.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-            ignore::WalkState::Continue
-        })
-    });
-    let mut files = Arc::try_unwrap(files).map(|m| m.into_inner().unwrap()).unwrap_or_default();
-    // A stable order: shallow paths first, then alphabetical (as copane's breadth-first walk).
-    files.sort_by(|a, b| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.cmp(b)));
-    let truncated = files.len() >= limit;
-    WalkResult { files, truncated }
+pub fn walk_files(fs: &Fs, root: &Path, limit: usize) -> WalkResult {
+    fs.walk_files(root, limit)
 }
 
 #[cfg(test)]
@@ -275,7 +237,7 @@ pub(crate) mod tests {
             ("node_modules/p/index.js", ""),
         ]);
         let root = d.path();
-        let mut m = IgnoreMatcher::new(root);
+        let mut m = IgnoreMatcher::new(crate::pfs::local(), root);
         assert!(m.is_ignored(&root.join("dist"), true));
         assert!(m.is_ignored(&root.join("dist/out.js"), false));
         assert!(m.is_ignored(&root.join("x.log"), false));
@@ -288,7 +250,7 @@ pub(crate) mod tests {
         assert_eq!(names, vec![("dist", true), ("src", false), (".gitignore", false), ("x.log", true)]);
         assert_eq!(list_dir(root, &mut m, false).len(), 2);
 
-        let w = walk_files(root, 1000);
+        let w = walk_files(&crate::pfs::local(), root, 1000);
         assert_eq!(w.files, vec![".gitignore", "src/.gitignore", "src/a.ts"]);
     }
 }

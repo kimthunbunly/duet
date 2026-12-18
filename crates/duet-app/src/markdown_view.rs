@@ -75,6 +75,8 @@ pub struct MarkdownView {
     content_h: f32,
     highlights: HashMap<u64, Option<Arc<duet_syntax::Lines>>>,
     pics: HashMap<PathBuf, PicEntry>,
+    /// Where the document's local images are read from.
+    fs: duet_core::pfs::Fs,
 }
 
 impl Default for MarkdownView {
@@ -84,6 +86,11 @@ impl Default for MarkdownView {
 }
 
 impl MarkdownView {
+    /// A view whose local images are read from `fs` (a remote project's server).
+    pub fn with_fs(fs: duet_core::pfs::Fs) -> Self {
+        Self { fs, ..Self::new() }
+    }
+
     pub fn new() -> Self {
         MarkdownView {
             doc: Document::default(),
@@ -93,6 +100,7 @@ impl MarkdownView {
             content_h: 0.0,
             highlights: HashMap::new(),
             pics: HashMap::new(),
+            fs: duet_core::pfs::local(),
         }
     }
 
@@ -165,6 +173,7 @@ impl MarkdownView {
         let mut out = MarkdownOutput::default();
         let doc = &self.doc;
         let mut r = Renderer {
+            fs: self.fs.as_ref(),
             base_dir,
             pics: &mut self.pics,
             highlights: &mut self.highlights,
@@ -351,6 +360,7 @@ fn link_at<'a>(
 }
 
 struct Renderer<'a> {
+    fs: &'a dyn duet_core::pfs::ProjectFs,
     base_dir: &'a Path,
     pics: &'a mut HashMap<PathBuf, PicEntry>,
     highlights: &'a mut HashMap<u64, Option<Arc<duet_syntax::Lines>>>,
@@ -779,15 +789,13 @@ impl Renderer<'_> {
         let now = ui.input(|i| i.time);
         let stale = self.pics.get(path).is_none_or(|e| now - e.checked > 2.0);
         if stale {
-            let stamp = std::fs::metadata(path)
-                .ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            let stamp = self.fs.stat(path).ok().and_then(|m| Some((m.len, m.mtime?)));
             let entry = self.pics.get_mut(path);
             match entry {
                 Some(e) if e.stamp == stamp => e.checked = now,
                 _ => {
                     let pic = if stamp.is_some() {
-                        Picture::load(path)
+                        Picture::load(self.fs, path)
                     } else {
                         Err("missing".into())
                     };

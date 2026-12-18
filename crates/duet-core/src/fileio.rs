@@ -3,6 +3,7 @@
 //! the editor can't show stripped (and reported).
 
 use std::hash::{Hash, Hasher};
+use crate::pfs::ProjectFs;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -79,8 +80,8 @@ pub fn encode_for_disk(text: &str, eol: Eol) -> String {
     }
 }
 
-pub fn load_file(path: &Path) -> Result<LoadedFile, FileError> {
-    let bytes = std::fs::read(path)?;
+pub fn load_file(fs: &dyn ProjectFs, path: &Path) -> Result<LoadedFile, FileError> {
+    let (bytes, meta) = fs.read_with_meta(path)?;
     let name = path.display().to_string();
     if bytes.contains(&0) {
         return Err(FileError::Binary(name));
@@ -89,30 +90,27 @@ pub fn load_file(path: &Path) -> Result<LoadedFile, FileError> {
     let body = if bom { &bytes[3..] } else { &bytes[..] };
     let raw = std::str::from_utf8(body).map_err(|_| FileError::NotUtf8(name))?;
     let (text, eol, sanitized) = decode_for_buffer(raw);
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mtime = meta.mtime;
     let hash = hash_text(&text);
     Ok(LoadedFile { text, eol, sanitized, bom, mtime, hash })
 }
 
 /// Writes atomically-ish (temp file + rename in the same folder) so a watcher never sees half a file.
-pub fn save_file(path: &Path, text: &str, eol: Eol, bom: bool) -> Result<(Option<SystemTime>, u64), FileError> {
+pub fn save_file(fs: &dyn ProjectFs, path: &Path, text: &str, eol: Eol, bom: bool) -> Result<(Option<SystemTime>, u64), FileError> {
     let mut data = Vec::with_capacity(text.len() + 3);
     if bom {
         data.extend_from_slice(&[0xef, 0xbb, 0xbf]);
     }
     data.extend_from_slice(encode_for_disk(text, eol).as_bytes());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     // Keep the file's permissions: write in place when it exists (rename would replace the inode).
-    std::fs::write(path, &data)?;
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mtime = fs.save(path, &data)?.mtime;
     Ok((mtime, hash_text(text)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pfs::LocalFs;
 
     #[test]
     fn eol_and_controls() {
@@ -128,12 +126,12 @@ mod tests {
         let d = crate::files::tests::tempdir::Dir::new();
         let p = d.path().join("x.txt");
         std::fs::write(&p, b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
-        let f = load_file(&p).unwrap();
+        let f = load_file(&LocalFs, &p).unwrap();
         assert!(f.bom);
         assert_eq!(f.text, "one\ntwo\n");
-        save_file(&p, "one\ntwo\nthree", f.eol, f.bom).unwrap();
+        save_file(&LocalFs, &p, "one\ntwo\nthree", f.eol, f.bom).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"\xef\xbb\xbfone\r\ntwo\r\nthree");
         std::fs::write(&p, [0u8, 1, 2]).unwrap();
-        assert!(matches!(load_file(&p), Err(FileError::Binary(_))));
+        assert!(matches!(load_file(&LocalFs, &p), Err(FileError::Binary(_))));
     }
 }

@@ -35,6 +35,7 @@ pub(super) struct MergeView {
     name: String,
     branch: String,
     worktree: PathBuf,
+    repo: duet_core::git::GitRepo,
     review: Option<Result<Review, String>>,
     sel: usize,
     /// The selected file's diff: (its path, the diff).
@@ -71,8 +72,8 @@ impl MergeView {
             return;
         }
         self.diff = Some((ch.rel.clone(), String::new()));
-        let (dir, base) = (self.worktree.clone(), r.base.clone());
-        self.spawn(ctx, move || Job::Diff(ch.rel.clone(), worktree::diff_since(&dir, &base, &ch)));
+        let (repo, dir, base) = (self.repo.clone(), self.worktree.clone(), r.base.clone());
+        self.spawn(ctx, move || Job::Diff(ch.rel.clone(), worktree::diff_since(&repo, &dir, &base, &ch)));
     }
 }
 
@@ -142,6 +143,7 @@ impl CopaneApp {
             name: s.name.clone(),
             branch: branch.clone(),
             worktree: dir.clone(),
+            repo: repo.clone(),
             review: None,
             sel: 0,
             diff: None,
@@ -272,7 +274,7 @@ impl CopaneApp {
                 v.ask = Some((msg::discard_confirm(n, &v.branch), Ask::Discard));
             }
             if v.blocked && pressed(Key::C) {
-                let mine = self.ai.repo().map_or(0, |r| worktree::uncommitted_count(&r.top));
+                let mine = self.ai.repo().map_or(0, |r| worktree::uncommitted_count(r, &r.top));
                 v.ask = Some((msg::commit_mine_confirm(mine, &v.branch), Ask::CommitMine));
             }
             if v.blocked && pressed(Key::S) {
@@ -405,7 +407,7 @@ impl CopaneApp {
             Some('m') if n > 0 => self.start_merge(v, ctx, false),
             Some('d') => v.ask = Some((msg::discard_confirm(n, &v.branch), Ask::Discard)),
             Some('c') => {
-                let mine = self.ai.repo().map_or(0, |r| worktree::uncommitted_count(&r.top));
+                let mine = self.ai.repo().map_or(0, |r| worktree::uncommitted_count(r, &r.top));
                 v.ask = Some((msg::commit_mine_confirm(mine, &v.branch), Ask::CommitMine));
             }
             Some('s') => {

@@ -52,6 +52,8 @@ part maps across.
   copy path, and send a file to the AI as `@path`.
 - **Project tabs.** Open several folders in one window, like terminal tabs, and switch between
   them without juggling windows.
+- **Folders on a server.** Open a folder on a Linux server over SSH: the window stays here, while
+  the files, the AI, terminals, git, search and language servers run on the server.
 - **Markdown preview and images.** Rendered Markdown (alerts, tables, code, images, GIFs) in a
   tab or beside the source, and images open as pictures.
 - **Keyboard first.** Command palette (`F1`), quick open (`⌘P` / `Ctrl+P`), and a help sheet of
@@ -167,6 +169,34 @@ A few keys to start with (on Linux use `Ctrl` where macOS shows `⌘`):
 | `⌘⌥K` | Every shortcut |
 | `⌘⌥⇧O` | Open another folder in a new project tab |
 
+### Folders on a server (SSH)
+
+**Open remote…** (on the welcome page, or `F1` → *Open a folder on a server over SSH*) lists the
+hosts in your `~/.ssh/config`. Pick one, or type `user@host`, then pick a folder on the server.
+Duet uses your system's `ssh`, so everything in your config works: `User`, `Port`,
+`IdentityFile`, `ProxyJump` and your ssh agent. If ssh asks for a key passphrase, a password, or
+whether to trust a new host, Duet shows the question. It passes your answer to ssh and doesn't
+store it.
+
+On the server, Duet runs a small helper that it copies to `~/.duet/bin` the first time. The helper
+serves files and runs git, search, formatters and language servers there. The AI pane's tabs
+(your AI CLI, terminals, dev servers) run on the server too, in its terminal. The server needs:
+
+- Linux on x86-64. Other systems are not supported yet.
+- Your tools installed there: `git`, your AI CLI (`claude`) and any language servers. Duet looks
+  for them on the PATH your login shell sets, so tools installed with npm or nvm are found.
+
+What to expect:
+
+- **Dev servers.** Clicking a `localhost` link from a dev server on the server (such as
+  `http://localhost:5173/`) forwards that port over SSH and opens it in your browser here. The
+  server's sshd must allow TCP forwarding (`AllowTcpForwarding`, which is on by default on most
+  distributions).
+- **A lost connection.** Your tabs and unsaved edits stay. Duet reconnects on its own when ssh
+  needs no passphrase. Otherwise, click *disconnected · Reconnect* in the status bar. Terminals
+  that were running on the server end; open them again from **+**.
+- **Recent folders.** Server folders appear in the recent list as `host:/path`.
+
 ## Configuration
 
 Settings live in `~/.config/duet/config.json` (or `$XDG_CONFIG_HOME/duet/config.json`). Open it
@@ -209,6 +239,7 @@ The code is a Cargo workspace:
 | `duet-term` | The terminal emulator used by the AI pane |
 | `duet-syntax` | tree-sitter highlighting |
 | `duet-lsp` | The language server client |
+| `duet-remote` | The helper Duet runs on a server for its folders (`scripts/build-remote.sh` builds it) |
 | `duet-app` | The egui app (binary `duet`) |
 
 [DESIGN.md](DESIGN.md) describes the look, and [PLAN.md](PLAN.md) the porting plan.

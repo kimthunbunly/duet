@@ -100,8 +100,8 @@ pub struct Picture {
 
 impl Picture {
     /// Read and decode an image file. Errors are messages for the view.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    pub fn load(fs: &dyn duet_core::pfs::ProjectFs, path: &Path) -> Result<Self, String> {
+        let bytes = fs.read(path).map_err(|e| e.to_string())?;
         Self::decode(&bytes, &path.display().to_string())
     }
 
@@ -248,6 +248,7 @@ pub fn fit(size: egui::Vec2, avail: egui::Vec2) -> egui::Vec2 {
 
 /// An image tab.
 pub struct ImageView {
+    fs: duet_core::pfs::Fs,
     path: PathBuf,
     pic: Option<Picture>,
     /// Why the picture can't be shown (deleted, unreadable).
@@ -256,9 +257,10 @@ pub struct ImageView {
 }
 
 impl ImageView {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let pic = Picture::load(path)?;
+    pub fn open(fs: duet_core::pfs::Fs, path: &Path) -> Result<Self, String> {
+        let pic = Picture::load(fs.as_ref(), path)?;
         Ok(ImageView {
+            fs,
             path: path.to_path_buf(),
             pic: Some(pic),
             error: None,
@@ -268,12 +270,12 @@ impl ImageView {
 
     /// Read the file again (it changed on disk). A failure keeps the tab with a message.
     pub fn reload(&mut self) {
-        if !self.path.exists() {
+        if !self.fs.exists(&self.path) {
             self.pic = None;
             self.error = Some("The file was deleted".into());
             return;
         }
-        match Picture::load(&self.path) {
+        match Picture::load(self.fs.as_ref(), &self.path) {
             Ok(p) => {
                 self.pic = Some(p);
                 self.error = None;
@@ -462,7 +464,7 @@ mod tests {
     fn image_tab_shows_and_survives_deletion() {
         let path = std::env::temp_dir().join(format!("duet-img-{}.png", std::process::id()));
         RgbaImage::new(30, 10).save(&path).expect("png");
-        let mut view = ImageView::open(&path).expect("open");
+        let mut view = ImageView::open(duet_core::pfs::local(), &path).expect("open");
         assert_eq!(view.info(), "PNG 30×10");
         let ctx = egui::Context::default();
         let mut full = ctx.run_ui(egui::RawInput::default(), |ui| view.show(ui, true));
@@ -472,6 +474,6 @@ mod tests {
         assert_eq!(view.error.as_deref(), Some("The file was deleted"));
         let mut full = ctx.run_ui(egui::RawInput::default(), |ui| view.show(ui, true));
         full.textures_delta.clear();
-        assert!(ImageView::open(&path).is_err());
+        assert!(ImageView::open(duet_core::pfs::local(), &path).is_err());
     }
 }

@@ -10,6 +10,7 @@ mod keys;
 mod line_ops;
 mod markdown_view;
 mod os_notify;
+mod remote_dialog;
 mod sf_symbols;
 mod style;
 mod watcher;
@@ -34,7 +35,7 @@ fn resolve_args() -> Result<Option<(PathBuf, Option<PathBuf>)>, String> {
         std::process::exit(0);
     }
     if matches!(arg.as_deref(), Some("--help" | "-h")) {
-        println!("duet [folder | file]\n\nOpens the folder or the file in its project. With neither, the welcome page\n(recent folders), or the current folder when startup.welcome is false.");
+        println!("duet [folder | file | ssh://host/path]\n\nOpens the folder or the file in its project. With neither, the welcome page\n(recent folders), or the current folder when startup.welcome is false.\nssh://host/path opens a folder on a server (host as in ~/.ssh/config).");
         std::process::exit(0);
     }
     let Some(arg) = arg else { return Ok(None) };
@@ -58,17 +59,50 @@ struct Shell {
     active: usize,
     /// Shown when no project is open (at startup, or after the last tab closed).
     welcome: Option<welcome::Welcome>,
+    /// Open Remote, over everything while it's open.
+    remote: Option<remote_dialog::RemoteDialog>,
     /// Background update checks (stop when dropped).
     _updates: duet_core::update::AutoUpdate,
 }
 
 impl Shell {
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
-        if let Some(i) = self.projects.iter().position(|p| p.root() == root) {
+        if let Some(i) = self.projects.iter().position(|p| p.host().is_none() && p.root() == root) {
             self.switch(i);
             return;
         }
         self.projects.push(app::CopaneApp::new(ctx, root, None, None));
+        self.switch(self.projects.len() - 1);
+    }
+
+    /// Draw Open Remote when it's open and act on what was chosen.
+    fn remote_ui(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.remote else { return };
+        match dialog.ui(ctx) {
+            Some(remote_dialog::RemoteAction::Close) => self.remote = None,
+            Some(remote_dialog::RemoteAction::Open { host, root, fs }) => {
+                self.remote = None;
+                self.open_remote(ctx, &host, root, fs);
+            }
+            Some(remote_dialog::RemoteAction::Reconnected { host, fs }) => {
+                self.remote = None;
+                // Every project on that host takes the new connection.
+                for p in self.projects.iter_mut().filter(|p| p.host() == Some(host.as_str())) {
+                    p.reconnected(&fs, ctx);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A folder on a server, over the connection Open Remote made.
+    fn open_remote(&mut self, ctx: &egui::Context, host: &str, root: PathBuf, fs: std::sync::Arc<duet_core::remote::RemoteFs>) {
+        if let Some(i) = self.projects.iter().position(|p| p.host() == Some(host) && p.root() == root) {
+            self.switch(i);
+            return;
+        }
+        self.welcome = None;
+        self.projects.push(app::CopaneApp::new_remote(ctx, fs, root));
         self.switch(self.projects.len() - 1);
     }
 
@@ -85,15 +119,32 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         if self.projects.is_empty() {
             let page = self.welcome.get_or_insert_with(|| welcome::Welcome::new(duet_core::state::load_recent(), dirs::home_dir().unwrap_or_default(), false));
-            let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), true)).inner;
+            // Under Open Remote the page takes no keys: they're typed into the dialog.
+            let keys = self.remote.is_none();
+            let held = if keys { vec![] } else { remote_dialog::hold_keys(&ctx) };
+            let act = egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| page.ui(ui, env!("CARGO_PKG_VERSION"), keys)).inner;
             match act {
                 Some(welcome::WelcomeAction::Open(root)) => {
                     self.welcome = None;
                     self.open(&ctx, root);
                 }
+                Some(welcome::WelcomeAction::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
+                Some(welcome::WelcomeAction::OpenRemoteAt { host, root }) => self.remote = Some(remote_dialog::RemoteDialog::open_at(&host, &root, &ctx)),
                 Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 None => {}
             }
+            remote_dialog::give_keys(&ctx, held);
+            // A folder dropped on the welcome page opens as a project (a file: its folder).
+            let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+            if let Some(p) = dropped.filter(|p| p.is_absolute() && self.remote.is_none()) {
+                let dir = if p.is_dir() { Some(p) } else { p.parent().map(std::path::Path::to_path_buf) };
+                if let Some(dir) = dir {
+                    self.welcome = None;
+                    self.open(&ctx, dir);
+                    return;
+                }
+            }
+            self.remote_ui(&ctx);
             return;
         }
 
@@ -126,6 +177,8 @@ impl eframe::App for Shell {
         let app = &mut self.projects[active];
         app.project_tabs = tabs;
         app.active_project = active;
+        app.input_blocked = self.remote.is_some();
+        let held = if app.input_blocked { remote_dialog::hold_keys(&ctx) } else { vec![] };
         for (msg, warn) in notices {
             app.notify_from_shell(msg, warn);
         }
@@ -153,17 +206,41 @@ impl eframe::App for Shell {
         match self.projects[active].project_req.take() {
             Some(app::ProjectReq::Switch(i)) => self.switch(i),
             Some(app::ProjectReq::Open(root)) => self.open(&ctx, root),
+            Some(app::ProjectReq::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
+            Some(app::ProjectReq::OpenRemoteAt(host, root)) => match self.projects.iter().position(|p| p.host() == Some(host.as_str()) && p.root() == root) {
+                Some(i) => self.switch(i),
+                None => self.remote = Some(remote_dialog::RemoteDialog::open_at(&host, &root, &ctx)),
+            },
+            Some(app::ProjectReq::Reconnect(host)) => self.remote = Some(remote_dialog::RemoteDialog::reconnect(&host, &ctx)),
             Some(app::ProjectReq::Close(i)) if i < self.projects.len() => {
                 self.switch(i);
                 self.projects[i].request_close(&ctx);
             }
             _ => {}
         }
+        remote_dialog::give_keys(&ctx, held);
+        self.remote_ui(&ctx);
     }
 }
 
+/// `ssh://host/abs/path` (or `ssh://host` for the home folder): a folder on a server.
+fn remote_arg(arg: &str) -> Option<(String, PathBuf)> {
+    let rest = arg.strip_prefix("ssh://")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    (!host.is_empty()).then(|| (host.to_string(), PathBuf::from(path)))
+}
+
 fn main() -> eframe::Result {
-    let args = match resolve_args() {
+    // Started by ssh to ask the user something (a passphrase): ask the window, then exit.
+    if let Some(code) = duet_core::remote::askpass::run_if_asked() {
+        std::process::exit(code);
+    }
+    let remote_start = std::env::args().nth(1).as_deref().and_then(remote_arg);
+    let args = if remote_start.is_some() { Ok(None) } else { resolve_args() };
+    let args = match args {
         Ok(v) => v,
         Err(e) => {
             eprintln!("duet: {e}");
@@ -175,6 +252,7 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| dirs::home_dir().unwrap_or_default());
     let welcome_on = duet_core::config::load_config(&duet_core::config::config_read_path()).0.startup.welcome;
     let start: Result<(PathBuf, Option<PathBuf>), ()> = match (args, restored.as_ref().and_then(|r| r.root.clone())) {
+        _ if remote_start.is_some() => Err(()),
         (Some(a), _) => Ok(a),
         (None, Some(root)) if root.is_dir() => Ok((root, None)),
         (None, _) if welcome_on => Err(()),
@@ -201,7 +279,7 @@ fn main() -> eframe::Result {
                 Ok((root, open)) => {
                     let restored = restored.filter(|r| r.root.as_ref() == Some(&root));
                     let others = restored.as_ref().map(|r| r.projects.clone()).unwrap_or_default();
-                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None, _updates: updates() };
+                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None, remote: None, _updates: updates() };
                     // A restart brings the other project tabs back too.
                     for r in others.into_iter().filter(|r| r.is_dir()) {
                         shell.open(&cc.egui_ctx, r);
@@ -211,9 +289,35 @@ fn main() -> eframe::Result {
                 }
                 Err(()) => {
                     style::install(&cc.egui_ctx);
-                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), _updates: updates() }
+                    // ssh://host/path: connect (asking in the dialog), then open it; an empty path
+                    // picks a folder from the home folder.
+                    let remote = remote_start.map(|(host, path)| {
+                        if path.as_os_str().is_empty() {
+                            let mut d = remote_dialog::RemoteDialog::new();
+                            d.connect_to(&host, &cc.egui_ctx);
+                            d
+                        } else {
+                            remote_dialog::RemoteDialog::open_at(&host, &path, &cc.egui_ctx)
+                        }
+                    });
+                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), remote, _updates: updates() }
                 }
             }))
         }),
     )
+}
+
+#[cfg(test)]
+mod remote_arg_tests {
+    use super::remote_arg;
+    use std::path::PathBuf;
+
+    #[test]
+    fn ssh_urls() {
+        assert_eq!(remote_arg("ssh://box/srv/app"), Some(("box".into(), PathBuf::from("/srv/app"))));
+        assert_eq!(remote_arg("ssh://dev@10.0.0.2/home/dev"), Some(("dev@10.0.0.2".into(), PathBuf::from("/home/dev"))));
+        assert_eq!(remote_arg("ssh://box"), Some(("box".into(), PathBuf::new())));
+        assert_eq!(remote_arg("ssh://"), None);
+        assert_eq!(remote_arg("./src"), None);
+    }
 }

@@ -39,7 +39,7 @@ impl CopaneApp {
 
     /// Open a remembered spot (not itself a jump to remember).
     fn go_to_spot(&mut self, to: &Location) {
-        if !to.path.is_file() {
+        if !self.fs.is_file(&to.path) {
             let rel = to.path.strip_prefix(&self.root).unwrap_or(&to.path).display().to_string();
             return self.notify(format!("{rel} is no longer there"), NoticeKind::Warn);
         }

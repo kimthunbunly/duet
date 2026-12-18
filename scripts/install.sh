@@ -24,6 +24,17 @@ link_cli() {
   fi
 }
 
+# The helper Open Remote copies to Linux x64 servers (a static Linux binary: built with Docker,
+# cargo-zigbuild or musl-gcc). Without it Duet works, but can't open folders on servers.
+HELPER=""
+if sh scripts/build-remote.sh >/dev/null 2>&1; then
+  HELPER="$ROOT/target/x86_64-unknown-linux-musl/release/duet-remote"
+  echo "Built the server helper (Open Remote)"
+else
+  echo "Note: couldn't build the server helper, so Open Remote won't connect. It needs Docker"
+  echo "  (running), cargo-zigbuild, or musl-gcc on Linux x64; then run this script again."
+fi
+
 case "$(uname -s)" in
   Darwin)
     APPS_DIR="${APPS_DIR:-$HOME/Applications}"
@@ -47,6 +58,10 @@ case "$(uname -s)" in
     install -m 755 target/release/duet "$BIN_DIR/duet.new"
     mv -f "$BIN_DIR/duet.new" "$BIN_DIR/duet"
     echo "Installed $BIN_DIR/duet"
+    if [ -n "$HELPER" ]; then
+      install -m 755 "$HELPER" "$BIN_DIR/duet-remote-linux-x64.new"
+      mv -f "$BIN_DIR/duet-remote-linux-x64.new" "$BIN_DIR/duet-remote-linux-x64"
+    fi
 
     DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
     ICON="$DATA/icons/hicolor/1024x1024/apps/duet.png"

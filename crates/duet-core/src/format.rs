@@ -21,7 +21,7 @@ pub const NO_LSP_FORMATTER: &str = "No language server that formats this file";
 pub const PRETTIER_NOT_FOUND: &str = "Prettier not found for this file";
 
 /// One step of a format chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Formatter {
     /// The Prettier binary to run.
     Prettier(PathBuf),
@@ -130,14 +130,25 @@ pub fn choose(path: &Path, root: &Path, setting: FormatterSetting, lsp_can_forma
     chain
 }
 
-/// Run a Prettier or bun fmt step on `text` as if it were `path`, in `root`.
-/// [`Formatter::Lsp`] is the app's to run: it gives `NoParser`.
-pub fn run(f: &Formatter, path: &Path, text: &str, root: &Path) -> Result<String, FormatError> {
+/// Run a Prettier or bun fmt step on `text` as if it were `path`, in `root`, on the machine
+/// `fs` is. [`Formatter::Lsp`] is the app's to run: it gives `NoParser`.
+pub fn run(fs: &dyn crate::pfs::ProjectFs, f: &Formatter, path: &Path, text: &str, root: &Path) -> Result<String, FormatError> {
     match f {
-        Formatter::Prettier(bin) => run_prettier(bin, path, text, root),
-        Formatter::BunFmt => run_bun_fmt(path, text, root),
+        Formatter::Prettier(bin) => prettier_result(tool(fs, &bin.to_string_lossy(), &["--stdin-filepath", &path.to_string_lossy()], text, root, None)),
+        Formatter::BunFmt => bun_result(tool(fs, "bun", &["fmt", "--stdin-filepath", &path.to_string_lossy()], text, root, Some(("BUN_BE_BUN", "1")))),
         Formatter::Lsp => Err(FormatError::NoParser),
     }
+}
+
+/// `program args` with `text` on stdin, on `fs`'s machine, with the login PATH.
+fn tool(fs: &dyn crate::pfs::ProjectFs, program: &str, args: &[&str], text: &str, cwd: &Path, env: Option<(&str, &str)>) -> std::io::Result<ToolOutput> {
+    let mut spec = crate::pfs::RunSpec::new(program, args, cwd);
+    spec.stdin = Some(text.to_string());
+    spec.timeout_ms = Some(TIMEOUT.as_millis() as u64);
+    spec.login_path = true;
+    spec.env.extend(env.map(|(k, v)| (k.to_string(), v.to_string())));
+    let o = fs.run(&spec)?;
+    Ok(ToolOutput { code: o.code, stdout: o.stdout, stderr: o.stderr })
 }
 
 // ---- Prettier ----
@@ -217,7 +228,11 @@ fn find_prettier_with(path: &Path, root: &Path, global: Option<PathBuf>) -> Opti
 pub fn run_prettier(bin: &Path, path: &Path, text: &str, cwd: &Path) -> Result<String, FormatError> {
     let mut cmd = Command::new(bin);
     cmd.arg("--stdin-filepath").arg(path).current_dir(cwd);
-    let out = run_tool(cmd, text, TIMEOUT).map_err(|e| FormatError::Failed(e.to_string()))?;
+    prettier_result(run_tool(cmd, text, TIMEOUT))
+}
+
+fn prettier_result(out: std::io::Result<ToolOutput>) -> Result<String, FormatError> {
+    let out = out.map_err(|e| FormatError::Failed(e.to_string()))?;
     match out.code {
         None => Err(FormatError::Failed("prettier took too long and was stopped".into())),
         Some(0) => Ok(out.stdout),
@@ -252,7 +267,11 @@ pub fn has_format_config(path: &Path, root: &Path) -> bool {
 pub fn run_bun_fmt(path: &Path, text: &str, cwd: &Path) -> Result<String, FormatError> {
     let mut cmd = Command::new("bun");
     cmd.arg("fmt").arg("--stdin-filepath").arg(path).current_dir(cwd).env("BUN_BE_BUN", "1");
-    let out = match run_tool(cmd, text, TIMEOUT) {
+    bun_result(run_tool(cmd, text, TIMEOUT))
+}
+
+fn bun_result(out: std::io::Result<ToolOutput>) -> Result<String, FormatError> {
+    let out = match out {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(FormatError::NoParser),
         Err(e) => return Err(FormatError::Failed(e.to_string())),
@@ -390,7 +409,7 @@ mod tests {
         make_executable(&bin);
         let f = Formatter::Prettier(bin.clone());
         let path = root.join("src/a.ts");
-        assert_eq!(run(&f, &path, "const a = 1\n", root), Ok("CONST A = 1\n".into()));
+        assert_eq!(run(&crate::pfs::LocalFs, &f, &path, "const a = 1\n", root), Ok("CONST A = 1\n".into()));
         let err = run_prettier(&bin, &path, "syntax error\n", root).unwrap_err();
         assert_eq!(error_notice(&f, &err.to_string()), "Prettier: [error] a.ts: SyntaxError: bad (1:1)");
         assert_eq!(formatted_notice(&f), "Formatted with Prettier (Ctrl+Z undoes)");
@@ -491,13 +510,13 @@ mod tests {
         let root = d.path();
         let md = root.join("a.md");
         let chain = choose(&md, root, FormatterSetting::Auto, false);
-        let out = run(&chain[0], &md, "# T\n*  a\n", root).unwrap();
+        let out = run(&crate::pfs::LocalFs, &chain[0], &md, "# T\n*  a\n", root).unwrap();
         assert_eq!(formatted_text("# T\n*  a\n", &out).as_deref(), Some("# T\n\n- a\n"));
         assert_eq!(formatted_notice(&chain[0]), "Formatted with bun fmt (Ctrl+Z undoes)");
         // Nothing formats Python: the chain is exhausted.
         let py = root.join("a.py");
         let chain = choose(&py, root, FormatterSetting::Auto, false);
-        assert_eq!(run(&chain[0], &py, "x  =  1\n", root), Err(FormatError::NoParser));
+        assert_eq!(run(&crate::pfs::LocalFs, &chain[0], &py, "x  =  1\n", root), Err(FormatError::NoParser));
     }
 
     #[test]

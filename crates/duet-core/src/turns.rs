@@ -9,6 +9,7 @@
 use crate::diff::{hunks, revert_hunk};
 use crate::fileio::hash_text;
 use crate::git::GitRepo;
+use crate::pfs::Fs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,6 +44,7 @@ struct Snapshot {
 }
 
 pub struct TurnLog {
+    fs: Fs,
     pub turns: Vec<Turn>,
     current: Option<Turn>,
     snapshot: Option<Snapshot>,
@@ -54,18 +56,25 @@ pub struct TurnLog {
     pub version: u64,
 }
 
-fn read(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|t| t.replace("\r\n", "\n"))
+fn read(fs: &Fs, path: &Path) -> Option<String> {
+    fs.read_to_string(path).ok().map(|t| t.replace("\r\n", "\n"))
 }
 
 impl TurnLog {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(fs: Fs, root: &Path) -> Self {
+        let repo = GitRepo::discover(&fs, root);
+        Self::with_repo(fs, repo)
+    }
+
+    /// With the repository already found (opening a project finds it once for everything).
+    pub fn with_repo(fs: Fs, repo: Option<GitRepo>) -> Self {
         Self {
+            fs,
             turns: vec![],
             current: None,
             snapshot: None,
             next_id: 1,
-            repo: GitRepo::discover(root),
+            repo,
             own_writes: HashMap::new(),
             version: 0,
         }
@@ -99,7 +108,7 @@ impl TurnLog {
         }
         turn.ended = true;
         for f in &mut turn.files {
-            f.after_hash = Some(read(&f.path).map(|t| hash_text(&t)));
+            f.after_hash = Some(read(&self.fs, &f.path).map(|t| hash_text(&t)));
         }
         self.publish(Some(turn));
     }
@@ -115,7 +124,7 @@ impl TurnLog {
     pub fn file_changed(&mut self, path: &Path, hint: Option<&str>) -> bool {
         self.own_writes.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(10));
         if let Some((expected, _)) = self.own_writes.get(path)
-            && read(path).map(|t| hash_text(&t)) == *expected
+            && read(&self.fs, path).map(|t| hash_text(&t)) == *expected
         {
             self.own_writes.remove(path);
             return false;
@@ -126,7 +135,7 @@ impl TurnLog {
         }
         let file = self.before(path, hint);
         // Neither there before nor now (a temp file of an atomic save): nothing to undo.
-        if file.known && file.before.is_none() && !path.exists() {
+        if file.known && file.before.is_none() && !self.fs.exists(path) {
             return false;
         }
         self.current.as_mut().unwrap().files.push(file);
@@ -138,7 +147,7 @@ impl TurnLog {
     pub fn edited_since(&self, turn: &Turn) -> Vec<PathBuf> {
         turn.files
             .iter()
-            .filter(|f| f.after_hash.is_some_and(|h| read(&f.path).map(|t| hash_text(&t)) != h))
+            .filter(|f| f.after_hash.is_some_and(|h| read(&self.fs, &f.path).map(|t| hash_text(&t)) != h))
             .map(|f| f.path.clone())
             .collect()
     }
@@ -146,6 +155,7 @@ impl TurnLog {
     /// Put files back as they were before the turn (all, or `paths`). Returns how many.
     pub fn undo(&mut self, turn_id: u64, paths: Option<&[PathBuf]>) -> usize {
         let Some(turn) = self.turns.iter().find(|t| t.id == turn_id).cloned() else { return 0 };
+        let fs = self.fs.clone();
         let mut n = 0;
         for f in &turn.files {
             if !f.known || paths.is_some_and(|p| !p.contains(&f.path)) {
@@ -153,8 +163,8 @@ impl TurnLog {
             }
             self.expect_own_write(&f.path, f.before.as_deref());
             let ok = match &f.before {
-                None => std::fs::remove_file(&f.path).is_ok() || !f.path.exists(),
-                Some(text) => f.path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&f.path, text).is_ok(),
+                None => fs.remove_file(&f.path).is_ok() || !fs.exists(&f.path),
+                Some(text) => f.path.parent().is_some_and(|d| fs.create_dir_all(d).is_ok()) && fs.write(&f.path, text.as_bytes()).is_ok(),
             };
             if ok {
                 n += 1;
@@ -167,11 +177,11 @@ impl TurnLog {
     pub fn undo_hunk(&mut self, turn_id: u64, path: &Path, index: usize) -> bool {
         let Some(f) = self.turns.iter().find(|t| t.id == turn_id).and_then(|t| t.files.iter().find(|f| f.path == path)).cloned() else { return false };
         let (Some(before), true) = (&f.before, f.known) else { return false };
-        let Some(now) = read(path) else { return false };
+        let Some(now) = read(&self.fs, path) else { return false };
         let Some(h) = hunks(before, &now).into_iter().nth(index) else { return false };
         let next = revert_hunk(&now, &h);
         self.expect_own_write(path, Some(&next));
-        std::fs::write(path, next).is_ok()
+        self.fs.write(path, next.as_bytes()).is_ok()
     }
 
     fn publish(&mut self, ended: Option<Turn>) {
@@ -194,13 +204,13 @@ impl TurnLog {
         let mut untracked = HashMap::new();
         let mut total = 0u64;
         for p in repo.untracked() {
-            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let size = self.fs.stat(&p).map(|m| m.len).unwrap_or(0);
             if total + size > MAX_UNTRACKED_BYTES {
                 untracked.insert(p, None);
                 continue;
             }
             total += size;
-            let text = std::fs::read(&p).ok().filter(|b| !b.contains(&0)).and_then(|b| String::from_utf8(b).ok());
+            let text = self.fs.read(&p).ok().filter(|b| !b.contains(&0)).and_then(|b| String::from_utf8(b).ok());
             untracked.insert(p, text);
         }
         Snapshot { sha, untracked }
@@ -250,7 +260,7 @@ mod tests {
         let d = repo(&[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]);
         let root = d.path();
         std::fs::write(root.join("u.txt"), "untracked\n").unwrap();
-        let mut log = TurnLog::new(root);
+        let mut log = TurnLog::new(crate::pfs::local(), root);
         log.begin("fix it");
         // The AI edits a tracked file, an untracked one, and creates a new one.
         std::fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
@@ -280,7 +290,7 @@ mod tests {
     #[test]
     fn empty_turns_are_dropped() {
         let d = repo(&[("a.txt", "x")]);
-        let mut log = TurnLog::new(d.path());
+        let mut log = TurnLog::new(crate::pfs::local(), d.path());
         log.begin("hi");
         log.end();
         assert!(log.turns.is_empty());

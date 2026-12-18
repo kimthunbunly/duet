@@ -105,7 +105,7 @@ impl SearchPanel {
     }
 
     /// Start (or restart) the search for the current fields, unless the results are for them.
-    fn tick(&mut self, root: &Path, ctx: &egui::Context, force: bool) {
+    fn tick(&mut self, fs: &duet_core::pfs::Fs, root: &Path, ctx: &egui::Context, force: bool) {
         if let Some(job) = &self.job {
             match job.rx.try_recv() {
                 Ok(res) => {
@@ -160,9 +160,10 @@ impl SearchPanel {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let (root, flag, ctx2) = (root.to_path_buf(), Arc::clone(&cancel), ctx.clone());
+        let (fs, root, flag, ctx2) = (fs.clone(), root.to_path_buf(), Arc::clone(&cancel), ctx.clone());
         std::thread::spawn(move || {
-            let r = ps::search_project(&root, &opts, &flag);
+            // Where the files are: here, or the helper on the server.
+            let r = fs.search(&root, &opts, &flag);
             if !flag.load(Ordering::Relaxed) {
                 let _ = tx.send(r);
                 ctx2.request_repaint();
@@ -281,7 +282,7 @@ impl CopaneApp {
         }
         let mut sub = fm.clone();
         sub.matches.retain(|m| !skip.contains(&m.line) && only.is_none_or(|o| o.contains(&m.line)));
-        let rep = ps::replace_in_files(std::slice::from_ref(&sub), opts, &replacement)?;
+        let rep = ps::replace_in_files(self.fs.as_ref(), std::slice::from_ref(&sub), opts, &replacement)?;
         if !rep.skipped.is_empty() {
             return Err(format!("{} changed on disk since the search; search again", fm.rel));
         }
@@ -363,7 +364,7 @@ impl CopaneApp {
     /// After a replace: search again, keeping the selection where it was.
     fn search_again(&mut self) {
         let root = self.root.clone();
-        self.search.tick(&root, &self.ctx.clone(), true);
+        self.search.tick(&self.fs.clone(), &root, &self.ctx.clone(), true);
     }
 
     fn search_choose(&mut self, row: Row) {
@@ -487,7 +488,7 @@ impl CopaneApp {
     pub(super) fn search_panel(&mut self, ui: &mut egui::Ui) {
         let root = self.root.clone();
         let ctx = ui.ctx().clone();
-        self.search.tick(&root, &ctx, false);
+        self.search.tick(&self.fs.clone(), &root, &ctx, false);
         let rows = self.search.rows();
         let row_h = style::ROW_H;
         let page = ((ui.available_height() - 110.0) / row_h).max(1.0) as usize;

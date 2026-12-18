@@ -130,6 +130,10 @@ pub struct AiPane {
     pub sessions: Vec<Session>,
     pub active: usize,
     next_id: u64,
+    /// Where the project's files are.
+    fs: duet_core::pfs::Fs,
+    /// A server's project: dev server ports forwarded here, for its localhost links.
+    forwards: Option<duet_core::remote::ports::Forwards>,
     root: PathBuf,
     config: AiConfig,
     services: Option<Vec<Service>>,
@@ -164,6 +168,9 @@ enum WtMsg {
     Created { name: String, command: String, args: Vec<String>, spot: duet_core::worktree::WorktreeSpot },
     Failed(String),
     Count { id: u64, n: usize },
+    /// The + menu's dev servers and leftover worktrees, looked up off the UI thread (on a
+    /// server that's many round trips).
+    MenuData { services: Vec<Service>, leftovers: Vec<duet_core::worktree::Leftover> },
 }
 
 fn now_ms() -> u64 {
@@ -171,11 +178,28 @@ fn now_ms() -> u64 {
 }
 
 impl AiPane {
-    pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
+    pub fn new(fs: duet_core::pfs::Fs, root: PathBuf, repo: Option<duet_core::git::GitRepo>, config: AiConfig, ctx: egui::Context) -> Self {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
-        let repo = duet_core::git::GitRepo::discover(&root);
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
+        let forwards = fs.host().map(duet_core::remote::ports::Forwards::new);
+        let pane = Self { sessions: vec![], active: 0, next_id: 1, fs, forwards, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None };
+        // Ready before the + menu first opens.
+        pane.refresh_menu_data();
+        pane
+    }
+
+    /// Look up the + menu's dev servers and leftover worktrees on a thread; the menu shows
+    /// what it has and updates when they arrive.
+    fn refresh_menu_data(&self) {
+        let (fs, root, configured, repo, tx, ctx) = (self.fs.clone(), self.root.clone(), self.config.services.clone(), self.repo.clone(), self.wt_tx.clone(), self.ctx.clone());
+        let open: Vec<String> = self.sessions.iter().filter_map(|s| s.branch.clone()).collect();
+        std::thread::spawn(move || {
+            let services = ai::services_for(&fs, &root, &configured);
+            let open: Vec<&str> = open.iter().map(String::as_str).collect();
+            let leftovers = repo.map(|r| duet_core::worktree::leftover_worktrees(&r, &root, &open)).unwrap_or_default();
+            let _ = tx.send(WtMsg::MenuData { services, leftovers });
+            ctx.request_repaint();
+        });
     }
 
     /// The default agent, started the first time the pane shows.
@@ -249,8 +273,26 @@ impl AiPane {
     }
 
     fn spawn(&self, kind: &Kind, cwd: &Path, size: (u16, u16), cell: &Cell) -> Result<Terminal, String> {
-        let (program, args, mut env) = match kind {
-            Kind::Agent { command, args, claude_session } => {
+        // A server's project: everything runs there, in a terminal ssh opens.
+        let remote = self.fs.host().map(|host| {
+            use duet_core::remote::pty::{RemoteRun, ssh_command};
+            let run = match kind {
+                Kind::Agent { command, args, claude_session } => RemoteRun::Exec {
+                    command: command.clone(),
+                    args: match claude_session {
+                        Some(id) => ai::claude_args(args, id),
+                        None => args.clone(),
+                    },
+                },
+                Kind::Terminal | Kind::Service { .. } => RemoteRun::Shell,
+            };
+            ssh_command(host, cwd, &run)
+        });
+        // ssh itself runs here: in a folder of this machine.
+        let local_cwd = if remote.is_some() { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) } else { cwd.to_path_buf() };
+        let (program, args, mut env) = match (remote, kind) {
+            (Some((program, args)), _) => (program, args, HashMap::new()),
+            (None, Kind::Agent { command, args, claude_session }) => {
                 let exe = duet_term::which(command, cwd).ok_or_else(|| format!("\"{command}\" not found in PATH"))?;
                 let args = match claude_session {
                     Some(id) => ai::claude_args(args, id),
@@ -258,7 +300,7 @@ impl AiPane {
                 };
                 (exe.to_string_lossy().into_owned(), args, HashMap::new())
             }
-            Kind::Terminal | Kind::Service { .. } => {
+            (None, Kind::Terminal | Kind::Service { .. }) => {
                 // The shell marks its commands (OSC 133): the tab knows when one ends.
                 let sh = duet_term::shell_command();
                 (sh.program, sh.args, sh.env)
@@ -275,7 +317,7 @@ impl AiPane {
         let t = Terminal::spawn(SpawnOptions {
             program,
             args,
-            cwd: cwd.to_path_buf(),
+            cwd: local_cwd,
             env,
             cols: size.0,
             rows: size.1,
@@ -481,6 +523,10 @@ impl AiPane {
         }
         while let Ok(m) = self.wt_rx.try_recv() {
             match m {
+                WtMsg::MenuData { services, leftovers } => {
+                    self.services = Some(services);
+                    self.leftovers = leftovers;
+                }
                 WtMsg::Created { name, command, args, spot } => {
                     let (size, cell) = (self.current_size(), self.cell());
                     let claude_session = ai::new_claude_session(&command, &args);
@@ -787,8 +833,18 @@ impl AiPane {
                     match ai::link_at(&line, pt.column.0, &s.cwd) {
                         Some(TerminalLink::File { path, line, col }) => out.open_file = Some((path, line, col)),
                         Some(TerminalLink::Url(url)) => {
-                            open_url(&url);
-                            out.notice = Some((format!("Opening {url}"), false));
+                            // On a server, its localhost is reached through a forwarded port.
+                            out.notice = Some(match self.forwards.as_ref().map(|f| f.open_here(&url)) {
+                                None => {
+                                    open_url(&url);
+                                    (format!("Opening {url}"), false)
+                                }
+                                Some(Ok(here)) => {
+                                    open_url(&here);
+                                    if here == url { (format!("Opening {url}"), false) } else { (format!("Opening {url} as {here} (forwarded from the server)"), false) }
+                                }
+                                Some(Err(e)) => (format!("Couldn't forward {url} from the server: {e}"), true),
+                            });
                         }
                         None => {}
                     }
@@ -1199,7 +1255,9 @@ impl AiPane {
         }
         // Worktrees left from before (their tab closed, or Duet restarted): open one again.
         let names: Vec<&str> = choices.iter().map(|c| c.0.as_str()).collect();
-        for l in if self.run_only { vec![] } else { self.leftovers.clone() } {
+        // (Looked up a moment ago: one opened since is left out.)
+        let leftovers: Vec<_> = self.leftovers.iter().filter(|l| !self.sessions.iter().any(|s| s.branch.as_deref() == Some(l.branch.as_str()))).cloned().collect();
+        for l in if self.run_only { vec![] } else { leftovers } {
             let (name, cmd, args) = &choices[duet_core::worktree::resume_choice(&l.slug, &names)];
             let label = duet_core::worktree::msg::resume(name, &l.branch);
             let action = Action::Resume { name: name.clone(), command: cmd.clone(), args: duet_core::worktree::resume_args(cmd, args), leftover: l.clone() };
@@ -1393,7 +1451,14 @@ impl AiPane {
 
     /// The menu with just the project's dev servers. Err: there are none.
     pub fn open_run(&mut self) -> Result<(), &'static str> {
-        let services = ai::services_for(&self.root, &self.config.services);
+        // Usually looked up already (see refresh_menu_data); the first time, now.
+        let services = match self.services.clone() {
+            Some(s) => {
+                self.refresh_menu_data();
+                s
+            }
+            None => ai::services_for(&self.fs, &self.root, &self.config.services),
+        };
         if services.is_empty() {
             return Err("No dev servers found: add a \"dev\" script to a package.json, or list them in the config (\"ai\": { \"services\": [...] })");
         }
@@ -1408,11 +1473,8 @@ impl AiPane {
         self.run_only = false;
         self.menu_open = true;
         self.menu_sel = 0;
-        if let Some(repo) = &self.repo {
-            let open: Vec<&str> = self.sessions.iter().filter_map(|s| s.branch.as_deref()).collect();
-            self.leftovers = duet_core::worktree::leftover_worktrees(repo, &self.root, &open);
-        }
-        self.services = Some(ai::services_for(&self.root, &self.config.services));
+        // Shown from what was looked up last; fresh ones replace them in a moment.
+        self.refresh_menu_data();
     }
 }
 

@@ -16,6 +16,8 @@ use std::path::PathBuf;
 pub struct ProjectTab {
     pub name: String,
     pub root: PathBuf,
+    /// The server the project is on (None: this machine).
+    pub host: Option<String>,
     /// An agent finished or waits for you.
     pub attention: Option<StretchEnd>,
     pub dirty: bool,
@@ -26,6 +28,12 @@ pub struct ProjectTab {
 pub enum ProjectReq {
     Switch(usize),
     Open(PathBuf),
+    /// Show Open Remote (a folder on a server over SSH).
+    OpenRemote,
+    /// Connect to this host and open this folder there (a recent project).
+    OpenRemoteAt(String, PathBuf),
+    /// Connect to this host again, asking for a passphrase if ssh needs one.
+    Reconnect(String),
     /// Close the tab at this index (the shell asks that project about unsaved work first).
     Close(usize),
 }
@@ -33,8 +41,15 @@ pub enum ProjectReq {
 impl CopaneApp {
     pub fn tab(&self) -> ProjectTab {
         ProjectTab {
-            name: self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.display().to_string()),
+            name: {
+                let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.display().to_string());
+                match self.fs.host() {
+                    Some(h) => format!("{h}: {name}"),
+                    None => name,
+                }
+            },
             root: self.root.clone(),
+            host: self.fs.host().map(str::to_string),
             attention: self.ai.attention(),
             dirty: self.buffers.has_dirty(),
         }
@@ -42,6 +57,11 @@ impl CopaneApp {
 
     pub fn root(&self) -> &std::path::Path {
         &self.root
+    }
+
+    /// The server the project is on (None: this machine).
+    pub fn host(&self) -> Option<&str> {
+        self.fs.host()
     }
 
     /// Unsaved work that hasn't been settled by the quit question.
@@ -71,6 +91,7 @@ impl CopaneApp {
     /// Every frame while another project is in front: what keeps a project alive. Returns a
     /// notice for the visible project (an agent finished, or waits).
     pub fn background_tick(&mut self, ctx: &egui::Context) -> Option<(String, bool)> {
+        self.link_tick(ctx);
         self.handle_fs_changes();
         self.review_tick(ctx);
         self.git_tick();
@@ -106,6 +127,8 @@ impl CopaneApp {
                 }
             }
             "project.open" => self.open_recent_page(true),
+            "project.openRemote" => self.project_req = Some(ProjectReq::OpenRemote),
+            "project.reconnect" => self.reconnect_command(),
             "project.close" => self.request_close(ctx),
             _ => return false,
         }
@@ -127,7 +150,11 @@ impl CopaneApp {
             let w = (g.size().x + 44.0 + if single { 0.0 } else { 16.0 }).min(max_w);
             let r = Rect::from_min_size(pos2(x, cy - 13.0), vec2(w, 26.0));
             let resp = ui.interact(r, ui.scope_id().with(("project-tab", i)), Sense::click());
-            let tip = format!("{}{}", crate::short_root(&t.root), if single { "\nOpen another folder" } else { "" });
+            let place = match &t.host {
+                Some(h) => format!("{h}:{}", t.root.display()),
+                None => crate::short_root(&t.root),
+            };
+            let tip = format!("{place}{}", if single { "\nOpen another folder" } else { "" });
             let resp = resp.on_hover_text(tip);
             let p = ui.painter();
             if active && !single {
@@ -192,8 +219,9 @@ impl CopaneApp {
 
     /// The welcome page over the editor: pick a folder for this tab, or for a new one.
     pub(super) fn open_recent_page(&mut self, new_tab: bool) {
-        let open: Vec<PathBuf> = if self.project_tabs.is_empty() { vec![self.root.clone()] } else { self.project_tabs.iter().map(|t| t.root.clone()).collect() };
-        let list = duet_core::state::load_recent().into_iter().filter(|r| !open.contains(&r.path)).collect();
+        let open: Vec<(Option<String>, PathBuf)> =
+            if self.project_tabs.is_empty() { vec![(self.fs.host().map(str::to_string), self.root.clone())] } else { self.project_tabs.iter().map(|t| (t.host.clone(), t.root.clone())).collect() };
+        let list = duet_core::state::load_recent().into_iter().filter(|r| !open.contains(&(r.host.clone(), r.path.clone()))).collect();
         self.recent_page = Some(crate::welcome::Welcome::new(list, self.root.clone(), false));
         self.recent_new_tab = new_tab;
     }

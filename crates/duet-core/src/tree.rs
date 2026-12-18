@@ -2,6 +2,7 @@
 //! fast, and the app calls this from its UI thread between frames.
 
 use crate::files::{DirEntry, IgnoreMatcher, list_dir};
+use crate::pfs::Fs;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -25,12 +26,12 @@ pub struct TreeModel {
 }
 
 impl TreeModel {
-    pub fn new(root: impl Into<PathBuf>, show_ignored: bool) -> Self {
+    pub fn new(fs: Fs, root: impl Into<PathBuf>, show_ignored: bool) -> Self {
         let root = root.into();
         let mut expanded = HashSet::new();
         expanded.insert(root.clone());
         let mut t = Self {
-            matcher: IgnoreMatcher::new(&root),
+            matcher: IgnoreMatcher::new(fs, &root),
             root,
             show_ignored,
             children: HashMap::new(),
@@ -46,6 +47,11 @@ impl TreeModel {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The filesystem the project's files are on.
+    pub fn fs(&self) -> &Fs {
+        self.matcher.fs()
     }
 
     fn changed(&mut self, structural: bool) {
@@ -137,7 +143,8 @@ impl TreeModel {
     /// Read the root and every open folder again.
     pub fn refresh_all(&mut self) {
         // Every open folder (loaded or not), and the root.
-        let mut dirs: Vec<PathBuf> = self.expanded.iter().filter(|d| d.is_dir()).cloned().collect();
+        let fs = self.fs().clone();
+        let mut dirs: Vec<PathBuf> = self.expanded.iter().filter(|d| fs.is_dir(d)).cloned().collect();
         if !dirs.contains(&self.root) {
             dirs.push(self.root.clone());
         }
@@ -208,6 +215,7 @@ impl TreeModel {
     /// Paths changed on disk: re-read each affected loaded folder once. Returns whether the set of
     /// files may have changed (added / removed), so the picker list can be rebuilt.
     pub fn on_fs_changes(&mut self, paths: &[PathBuf]) -> bool {
+        let fs = self.fs().clone();
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         let mut files_changed = false;
         for p in paths {
@@ -219,13 +227,14 @@ impl TreeModel {
                 self.matcher.invalidate(p.parent());
                 files_changed = true;
             }
-            if !p.exists() {
+            let meta = fs.stat(p);
+            if meta.is_err() {
                 files_changed = true;
                 self.children.retain(|k, _| !k.starts_with(p));
                 self.expanded.retain(|k| !k.starts_with(p) || *k == self.root);
                 self.matcher.forget(p);
                 dirs.remove(p);
-            } else if p.is_file() {
+            } else if meta.is_ok_and(|m| m.is_file) {
                 let known = p.parent().and_then(|d| self.children.get(d)).is_some_and(|es| es.iter().any(|e| &e.path == p));
                 if !known {
                     files_changed = true;
@@ -256,7 +265,7 @@ mod tests {
     fn expand_reveal_move() {
         let d = fixture(&[("a/b/c.txt", ""), ("a/z.txt", ""), ("top.txt", "")]);
         let root = d.path();
-        let mut t = TreeModel::new(root, true);
+        let mut t = TreeModel::new(crate::pfs::local(), root, true);
         assert_eq!(t.rows().len(), 2);
         assert_eq!(t.selected.as_deref(), Some(root.join("a").as_path()));
         t.toggle(&root.join("a"));

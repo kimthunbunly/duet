@@ -6,6 +6,7 @@ use super::{ConfirmAction, CopaneApp, Focus, Modal, NoticeKind};
 use crate::editor_view::{Decorations, Peek};
 use crate::style::{self, c};
 use duet_core::buffers::BufferId;
+use duet_core::pfs::Fs;
 use duet_core::diff::{Hunk, apply_hunk, hunk_at, hunks, revert_hunk};
 use duet_core::git::{
     BlameLine, Branch, BranchInfo, GitRepo, HunkMode, LineChange, LogEntry, NOT_COMMITTED, StatusEntry, ago, describe_blame, diff_hunks, line_changes, mark_for, mark_rank,
@@ -114,17 +115,21 @@ pub struct GitState {
     pub panel: Panel,
     /// The git change peek (Alt+H).
     pub peek: Option<BufferId>,
+    /// The project's files, and the machine git runs on.
+    fs: Fs,
 }
 
 impl GitState {
-    pub fn new(root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
+    /// Git runs where `fs` is: on this machine, or on the server.
+    /// `repo`: the project's repository, found by the caller (once, for everything).
+    pub fn new(fs: &Fs, root: &Path, repo: Option<GitRepo>, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
         let (tx, rx) = channel();
-        let repo = GitRepo::discover(root);
         let mut g = Self {
             repos: repo.iter().cloned().collect(),
             main: repo.clone(),
             repo_info: HashMap::new(),
             root: root.to_path_buf(),
+            fs: fs.clone(),
             scan: (scan_depth, submodules),
             last_scan: None,
             history_wanted: None,
@@ -164,10 +169,10 @@ impl GitState {
             return;
         }
         self.last_scan = Some(Instant::now());
-        let (root, (depth, sub), tx, ctx) = (self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
+        let (fs, root, (depth, sub), tx, ctx) = (self.fs.clone(), self.root.clone(), self.scan, self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let main = if find_main { GitRepo::discover(&root) } else { None };
-            let _ = tx.send(Msg::Repos(main, duet_core::git::scan_repos(&root, depth, sub)));
+            let main = if find_main { GitRepo::discover(&fs, &root) } else { None };
+            let _ = tx.send(Msg::Repos(main, fs.scan_repos(&root, depth, sub)));
             ctx.request_repaint();
         });
     }
@@ -373,7 +378,7 @@ impl CopaneApp {
                 let mut repos: Vec<GitRepo> = self.git.main.iter().cloned().collect();
                 for top in found {
                     if !repos.iter().any(|r| r.top == top) {
-                        repos.push(GitRepo { top });
+                        repos.push(GitRepo { top, fs: self.git.fs.clone() });
                     }
                 }
                 let mut new_tops: Vec<PathBuf> = repos.iter().map(|r| r.top.clone()).collect();
@@ -558,7 +563,7 @@ impl CopaneApp {
                     let Some(head) = head else { continue };
                     let now = match self.buffers.by_path(&path) {
                         Some(b) => Some(b.text.text()),
-                        None => std::fs::read_to_string(&path).ok(),
+                        None => self.fs.read_to_string(&path).ok(),
                     };
                     if now.is_some_and(|n| lf(&n) == lf(&head)) {
                         self.rv.review.accept_file(&path);
@@ -845,6 +850,79 @@ impl CopaneApp {
         true
     }
 
+    /// The repository dropdown: the shown one (its branch, changed files), and the list to
+    /// choose from, the shown one checked. Returns the one chosen.
+    fn repo_select(&self, ui: &mut egui::Ui, current: &Path) -> Option<PathBuf> {
+        use egui::{Align2, FontId, Rect, pos2};
+        let info = |top: &Path| self.git.repo_info.get(top).cloned().unwrap_or((0, None));
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        let resp = resp.on_hover_text(format!("{} repositories: choose one (n / Shift+N)", self.git.repos.len()));
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let p = ui.painter();
+        p.rect_filled(rect, style::RADIUS_CONTROL, if resp.hovered() || open { c(col::SELECTION_BG) } else { c(col::SEGMENT_BG) });
+        p.rect_stroke(rect, style::RADIUS_CONTROL, egui::Stroke::new(1.0, if open { c(col::BORDER_FOCUSED) } else { c(col::BORDER) }), egui::StrokeKind::Inside);
+        let y = rect.center().y;
+        p.text(pos2(rect.left() + 9.0, y), Align2::LEFT_CENTER, style::icon::REPO, FontId::monospace(13.0), c(col::DIM));
+        let (n, branch) = info(current);
+        let right = p.text(pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, style::icon::CHEVRON_DOWN, FontId::monospace(13.0), c(col::DIM));
+        let mut text_right = right.left() - 6.0;
+        if n > 0 {
+            let b = p.text(pos2(text_right, y), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(11.0), c(col::DIM));
+            text_right = b.left() - 6.0;
+        }
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&self.git.repo_name(current), 0.0, egui::TextFormat::simple(FontId::proportional(13.0), c(col::TEXT)));
+        if let Some(b) = &branch {
+            job.append(&format!("{} {}", style::icon::BRANCH, b.name), 8.0, egui::TextFormat::simple(FontId::proportional(12.0), c(col::DIM)));
+        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_right - rect.left() - 28.0);
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(rect.left() + 28.0, y - g.size().y / 2.0), g, c(col::TEXT));
+        let mut chosen = None;
+        egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(rect.width())
+            .gap(2.0)
+            .show(|ui| {
+                ui.set_width(rect.width() - 12.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for r in &self.git.repos {
+                        let (n, branch) = info(&r.top);
+                        let on = r.top == current;
+                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(row, style::RADIUS_CONTROL, c(col::SELECTION_BG));
+                        }
+                        let y = row.center().y;
+                        if on {
+                            p.text(pos2(row.left() + 8.0, y), Align2::LEFT_CENTER, style::icon::CHECK, FontId::monospace(13.0), c(col::ACCENT));
+                        }
+                        let mut right = row.right() - 8.0;
+                        if n > 0 {
+                            right = p.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(11.0), c(col::DIM)).left() - 8.0;
+                        }
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&self.git.repo_name(&r.top), 0.0, egui::TextFormat::simple(FontId::proportional(13.0), c(col::TEXT)));
+                        if let Some(b) = &branch {
+                            job.append(&format!("{} {}", style::icon::BRANCH, b.name), 8.0, egui::TextFormat::simple(FontId::proportional(12.0), c(col::DIM)));
+                        }
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(right - row.left() - 28.0);
+                        let g = ui.painter().layout_job(job);
+                        let at = Rect::from_min_size(pos2(row.left() + 28.0, y - g.size().y / 2.0), g.size());
+                        ui.painter().galley(at.min, g, c(col::TEXT));
+                        if resp.on_hover_text(r.top.display().to_string()).clicked() {
+                            if !on {
+                                chosen = Some(r.top.clone());
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        chosen
+    }
+
     /// Source control: choose repository. Each with its branch and changed files.
     fn pick_repo(&mut self) {
         use super::tree_ops::{MenuAction, MenuItem};
@@ -859,11 +937,13 @@ impl CopaneApp {
             .map(|r| {
                 let (n, b) = self.git.repo_info.get(&r.top).cloned().unwrap_or((0, None));
                 let branch = b.map(|b| format!("  {} {}", style::icon::BRANCH, b.name)).unwrap_or_default();
-                MenuItem { label: format!("{}{branch}", self.git.repo_name(&r.top)), hint: if n > 0 { format!("● {n}") } else { String::new() }, enabled: true, action: MenuAction::ScmRepo(r.top.clone()) }
+                let check = if self.git.repo.as_ref().is_some_and(|c| c.top == r.top) { style::icon::CHECK } else { " " };
+                MenuItem { label: format!("{check}  {}{branch}", self.git.repo_name(&r.top)), hint: if n > 0 { format!("● {n}") } else { String::new() }, enabled: true, action: MenuAction::ScmRepo(r.top.clone()) }
             })
             .collect();
+        let cur = self.git.repo.as_ref().and_then(|c| self.git.repos.iter().position(|r| r.top == c.top)).unwrap_or(0);
         let at = self.ctx.content_rect().center() - vec2(160.0, 80.0);
-        self.modal = Some(Modal::Menu { at, items, selected: Some(0) });
+        self.modal = Some(Modal::Menu { at, items, selected: Some(cur) });
     }
 
     pub(super) fn show_repo(&mut self, top: PathBuf) {
@@ -1147,25 +1227,16 @@ impl CopaneApp {
                 return Msg::CommitMessage(Err("Stage something first".into()));
             }
             let prompt = "Write a git commit message for the staged diff on stdin. First line: imperative summary under 72 characters. Then a blank line and a few short lines only if the change needs explaining. Output only the message, no quotes or code fences.";
-            let out = std::process::Command::new(&cmd)
-                .args(["-p", prompt])
-                .current_dir(&r.top)
-                .env_remove("CLAUDECODE")
-                .env_remove("CLAUDE_CODE_ENTRYPOINT")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .and_then(|mut ch| {
-                    use std::io::Write;
-                    if let Some(mut si) = ch.stdin.take() {
-                        let _ = si.write_all(diff.as_bytes());
-                    }
-                    ch.wait_with_output()
-                });
+            // Where the repository is: here, or on the server (its claude, its sign-in, its PATH).
+            let mut spec = duet_core::pfs::RunSpec::new(cmd.as_str(), &["-p", prompt], &r.top);
+            spec.env_remove = vec!["CLAUDECODE".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
+            spec.stdin = Some(diff);
+            spec.timeout_ms = Some(180_000);
+            spec.login_path = true;
+            let out = r.fs.run(&spec);
             match out {
-                Ok(o) if o.status.success() => {
-                    let msg = String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("```").trim_end_matches("```").trim().to_string();
+                Ok(o) if o.ok() => {
+                    let msg = o.stdout.trim().trim_start_matches("```").trim_end_matches("```").trim().to_string();
                     Msg::CommitMessage(if msg.is_empty() { Err("The AI did not return a message".into()) } else { Ok(msg) })
                 }
                 Ok(_) => Msg::CommitMessage(Err("The AI did not return a message".into())),
@@ -1340,23 +1411,12 @@ impl CopaneApp {
         let mut action: Action = None;
         self.scm_keys(ui);
         Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-            // Several repositories: a tab each, with its count of changed files.
+            // Several repositories: a dropdown to choose one.
             if self.git.repos.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for r in self.git.repos.clone() {
-                        let n = self.git.repo_info.get(&r.top).map_or(0, |(n, _)| *n);
-                        let label = format!("{}{}", self.git.repo_name(&r.top), if n > 0 { format!(" {n}") } else { String::new() });
-                        let on = r.top == repo_top;
-                        let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { c(col::TEXT) } else { c(col::DIM) }))
-                            .fill(if on { c(col::SEGMENT_BG) } else { Color32::TRANSPARENT });
-                        if ui.add(b).on_hover_text("Show this repository (n / Shift+N)").clicked() {
-                            let top = r.top.clone();
-                            action = Some(Box::new(move |a: &mut Self| a.git.switch_repo(&top)));
-                        }
-                    }
-                });
-                ui.add_space(4.0);
+                if let Some(top) = self.repo_select(ui, &repo_top) {
+                    action = Some(Box::new(move |a: &mut Self| a.git.switch_repo(&top)));
+                }
+                ui.add_space(6.0);
             }
             // Commit message.
             let msg_id = egui::Id::unique("duet-commit-message");

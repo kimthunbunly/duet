@@ -12,7 +12,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The helper Open Remote copies to Linux x64 servers: static (musl), so it runs on any distro.
+  # It goes into every download, beside Duet: the two must speak the same protocol.
+  helper:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-helper
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        run: |
+          cargo build --release -p duet-remote --target x86_64-unknown-linux-musl
+          ./target/x86_64-unknown-linux-musl/release/duet-remote --version
+          ! ldd target/x86_64-unknown-linux-musl/release/duet-remote 2>/dev/null | grep -q "=>"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: duet-remote-linux-x64
+          path: target/x86_64-unknown-linux-musl/release/duet-remote
+
   build:
+    needs: helper
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +56,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: duet-remote-linux-x64
+          path: helper
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -49,11 +77,12 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          scripts/bundle-macos.sh --no-build
+          HELPER=helper/duet-remote scripts/bundle-macos.sh --no-build
           # ditto keeps the bundle's signature and permissions intact.
           ditto -c -k --keepParent target/release/Duet.app "duet-${{ matrix.target }}-app.zip"
           mkdir -p out/duet
           cp target/release/duet out/duet/
+          install -m 755 helper/duet-remote out/duet/duet-remote-linux-x64
           tar -C out -czf "duet-${{ matrix.target }}.tar.gz" duet
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -61,6 +90,7 @@ jobs:
           mkdir -p out/duet
           cp target/release/duet packaging/linux/duet.desktop out/duet/
           cp packaging/icon.png out/duet/duet.png
+          install -m 755 helper/duet-remote out/duet/duet-remote-linux-x64
           tar -C out -czf "duet-${{ matrix.target }}.tar.gz" duet
 
       - uses: actions/upload-artifact@v7
@@ -76,6 +106,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          # The platform builds (duet-darwin-*, duet-linux-*); the helper is inside them.
+          pattern: duet-[dl]*
           merge-multiple: true
       - run: sha256sum duet-* > SHA256SUMS
       - name: Publish
