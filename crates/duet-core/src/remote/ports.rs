@@ -125,12 +125,13 @@ mod tests {
         assert_eq!(local_url("file://localhost:1/x"), None);
     }
 
+    /// (That a free port is kept isn't checked: other tests may take it the moment it's freed.)
     #[test]
-    fn a_free_port_is_the_same_one_when_it_can_be() {
+    fn a_busy_port_gets_another_one() {
         let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let busy = taken.local_addr().unwrap().port();
-        assert_ne!(free_port(busy).unwrap(), busy);
-        drop(taken);
-        assert_eq!(free_port(busy).unwrap(), busy);
+        let other = free_port(busy).unwrap();
+        assert_ne!(other, busy);
+        assert!(TcpListener::bind(("127.0.0.1", other)).is_ok(), "and it's free");
     }
 }

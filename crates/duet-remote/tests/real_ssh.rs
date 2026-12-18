@@ -5,7 +5,38 @@
 //!   DUET_E2E_PASSPHRASE the key's passphrase
 //!   DUET_E2E_ASKPASS    the askpass program: a built `duet` (target/debug/duet)
 //!   DUET_REMOTE_HELPER  a Linux build of duet-remote
+//!   DUET_E2E_LSP        set when the server has `pylsp` and `python3`: checks a language server
+//!                       and a forwarded dev server too
 //! then `cargo test -p duet-remote --test real_ssh -- --ignored --nocapture`.
+//!
+//! A server in Docker (the image needs `git`, and `py3-lsp-server` for DUET_E2E_LSP):
+//!
+//! ```text
+//! ssh-keygen -t ed25519 -N 'test pass' -f key
+//! # Dockerfile
+//! FROM alpine:3.20
+//! RUN apk add --no-cache openssh git py3-lsp-server && ssh-keygen -A \
+//!  && sed -i 's/^AllowTcpForwarding no/AllowTcpForwarding yes/' /etc/ssh/sshd_config \
+//!  && adduser -D -s /bin/sh dev && passwd -u dev && mkdir -p /home/dev/.ssh /home/dev/project/src \
+//!  && echo 'fn main() {}' > /home/dev/project/src/main.rs
+//! COPY key.pub /home/dev/.ssh/authorized_keys
+//! RUN chown -R dev:dev /home/dev && chmod 700 /home/dev/.ssh && chmod 600 /home/dev/.ssh/authorized_keys
+//! CMD ["/usr/sbin/sshd", "-D", "-e"]
+//!
+//! docker build --platform linux/amd64 -t duet-e2e-sshd . \
+//!  && docker run -d --rm --platform linux/amd64 --name duet-e2e -p 127.0.0.1:22022:22 duet-e2e-sshd
+//! # config (DUET_SSH_CONFIG), with DUET_E2E_HOST=duet-test:
+//! Host duet-test
+//!   HostName 127.0.0.1
+//!   Port 22022
+//!   User dev
+//!   IdentityFile /abs/path/key
+//!   IdentitiesOnly yes
+//!   UserKnownHostsFile /abs/path/known_hosts
+//!   StrictHostKeyChecking ask
+//! ```
+//!
+//! Run it without an ssh agent (`env -u SSH_AUTH_SOCK`) so the passphrase is asked.
 
 use duet_core::pfs::ProjectFs;
 use duet_core::remote::{Prompter, Step, connect};

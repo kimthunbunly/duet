@@ -172,6 +172,8 @@ pub fn local_helper() -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     let exe = std::env::current_exe().ok()?;
+    // Started through a link (`~/.local/bin/duet` → Duet.app): look beside the real binary.
+    let exe = exe.canonicalize().unwrap_or(exe);
     let dir = exe.parent()?;
     let candidates = [
         dir.join(HELPER_FILE),

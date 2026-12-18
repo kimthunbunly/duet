@@ -5,6 +5,8 @@
 # DUET_BIN   the binary to bundle (default target/release/duet; e.g. a universal one from lipo)
 # OUT_DIR    where Duet.app goes (default target/release)
 # SIGN=0     skip the ad-hoc code signature
+# HELPER     the Linux server helper to include (default target/x86_64-unknown-linux-musl/release/
+#            duet-remote, from scripts/build-remote.sh); without one, Open Remote can't connect
 #
 # Layout: Contents/MacOS/Duet is a small shell launcher (packaging/macos/launcher.sh) that picks up
 # the user's shell PATH when started from Finder, then execs Contents/MacOS/duet-bin.
@@ -31,6 +33,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$BIN" "$APP/Contents/MacOS/duet-bin"
 install -m 755 packaging/macos/launcher.sh "$APP/Contents/MacOS/Duet"
+# The helper Open Remote copies to Linux servers (it never runs here).
+HELPER="${HELPER:-$ROOT/target/x86_64-unknown-linux-musl/release/duet-remote}"
+if [ -f "$HELPER" ]; then
+  install -m 755 "$HELPER" "$APP/Contents/Resources/duet-remote-linux-x64"
+else
+  echo "bundle-macos: no server helper at $HELPER (scripts/build-remote.sh builds it): Open Remote won't connect" >&2
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Icon: packaging/icon.png (drawn by scripts/make-icon.py) -> Duet.icns.

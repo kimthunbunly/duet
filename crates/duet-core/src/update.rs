@@ -373,7 +373,18 @@ pub fn install_release(http: &dyn Http, repo: &str, tag: &str, asset: &str, targ
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| io_err(e, &new))?;
         }
-        swap_into_place(&new, target.path())
+        swap_into_place(&new, target.path())?;
+        // The server helper that comes with this Duet (Duet.app carries its own): it must speak
+        // the same protocol, so it's replaced with the binary.
+        if let InstallTarget::Binary(exe) = target {
+            let helper = out.join("duet").join(crate::remote::ssh::HELPER_FILE);
+            if helper.is_file()
+                && let Some(dir) = exe.parent()
+            {
+                swap_into_place(&helper, &dir.join(crate::remote::ssh::HELPER_FILE))?;
+            }
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
@@ -757,6 +768,7 @@ mod tests {
         let src = dir.path().join("src");
         std::fs::create_dir_all(src.join("duet")).unwrap();
         std::fs::write(src.join("duet/duet"), "#!/bin/sh\necho new\n").unwrap();
+        std::fs::write(src.join("duet/duet-remote-linux-x64"), "new helper").unwrap();
         let archive = dir.path().join("duet-linux-x64.tar.gz");
         let ok = std::process::Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&src).arg("duet").status().unwrap();
         assert!(ok.success());
@@ -770,14 +782,17 @@ mod tests {
         let bin = u.target.as_ref().unwrap().path().to_path_buf();
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         std::fs::write(&bin, "old").unwrap();
+        std::fs::write(bin.with_file_name("duet-remote-linux-x64"), "old helper").unwrap();
 
         assert_eq!(u.check(UpdateMode::Auto), UpdateOutcome::Installed("v0.3.0".into()));
+        assert_eq!(std::fs::read_to_string(bin.with_file_name("duet-remote-linux-x64")).unwrap(), "new helper", "the server helper is updated with Duet");
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "#!/bin/sh\necho new\n");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o755);
         // Nothing left beside it.
-        let names: Vec<_> = std::fs::read_dir(bin.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("duet")]);
+        let mut names: Vec<_> = std::fs::read_dir(bin.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("duet"), std::ffi::OsString::from("duet-remote-linux-x64")]);
 
         // A tampered download is refused and the installed binary kept.
         let dir2 = tempfile::tempdir().unwrap();
