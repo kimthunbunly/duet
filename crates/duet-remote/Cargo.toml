@@ -1,0 +1,14 @@
+[package]
+name = "duet-remote"
+version = "0.2.4"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kimthunbunly/duet"
+description = "Duet's helper on a server: serves a project's files to Duet over ssh"
+
+[dependencies]
+# Without the self-updater's HTTP client: the helper never downloads anything.
+duet-core = { path = "../duet-core", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

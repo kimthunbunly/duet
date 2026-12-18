@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod nav;
 pub mod pfs;
 pub mod project_search;
+pub mod remote;
 pub mod review;
 pub mod search;
 pub mod state;

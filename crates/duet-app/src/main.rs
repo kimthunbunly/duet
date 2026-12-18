@@ -10,6 +10,7 @@ mod keys;
 mod line_ops;
 mod markdown_view;
 mod os_notify;
+mod remote_dialog;
 mod sf_symbols;
 mod style;
 mod watcher;
@@ -58,6 +59,8 @@ struct Shell {
     active: usize,
     /// Shown when no project is open (at startup, or after the last tab closed).
     welcome: Option<welcome::Welcome>,
+    /// Open Remote, over everything while it's open.
+    remote: Option<remote_dialog::RemoteDialog>,
     /// Background update checks (stop when dropped).
     _updates: duet_core::update::AutoUpdate,
 }
@@ -70,6 +73,21 @@ impl Shell {
         }
         self.projects.push(app::CopaneApp::new(ctx, root, None, None));
         self.switch(self.projects.len() - 1);
+    }
+
+    /// Draw Open Remote when it's open and act on what was chosen.
+    fn remote_ui(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.remote else { return };
+        match dialog.ui(ctx) {
+            Some(remote_dialog::RemoteAction::Close) => self.remote = None,
+            Some(remote_dialog::RemoteAction::Open { host, root, fs }) => {
+                // Projects on a server open in the next step of remote support; until then the
+                // dialog says so and stays.
+                let _ = fs;
+                dialog.note(format!("Opening {host}:{} as a project isn't ready yet: the file tree, terminal and AI on the server come next.", root.display()));
+            }
+            None => {}
+        }
     }
 
     fn switch(&mut self, i: usize) {
@@ -91,9 +109,11 @@ impl eframe::App for Shell {
                     self.welcome = None;
                     self.open(&ctx, root);
                 }
+                Some(welcome::WelcomeAction::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
                 Some(welcome::WelcomeAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 None => {}
             }
+            self.remote_ui(&ctx);
             return;
         }
 
@@ -153,12 +173,14 @@ impl eframe::App for Shell {
         match self.projects[active].project_req.take() {
             Some(app::ProjectReq::Switch(i)) => self.switch(i),
             Some(app::ProjectReq::Open(root)) => self.open(&ctx, root),
+            Some(app::ProjectReq::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
             Some(app::ProjectReq::Close(i)) if i < self.projects.len() => {
                 self.switch(i);
                 self.projects[i].request_close(&ctx);
             }
             _ => {}
         }
+        self.remote_ui(&ctx);
     }
 }
 
@@ -201,7 +223,7 @@ fn main() -> eframe::Result {
                 Ok((root, open)) => {
                     let restored = restored.filter(|r| r.root.as_ref() == Some(&root));
                     let others = restored.as_ref().map(|r| r.projects.clone()).unwrap_or_default();
-                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None, _updates: updates() };
+                    let mut shell = Shell { projects: vec![app::CopaneApp::new(&cc.egui_ctx, root, open, restored)], active: 0, welcome: None, remote: None, _updates: updates() };
                     // A restart brings the other project tabs back too.
                     for r in others.into_iter().filter(|r| r.is_dir()) {
                         shell.open(&cc.egui_ctx, r);
@@ -211,7 +233,7 @@ fn main() -> eframe::Result {
                 }
                 Err(()) => {
                     style::install(&cc.egui_ctx);
-                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), _updates: updates() }
+                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), remote: None, _updates: updates() }
                 }
             }))
         }),

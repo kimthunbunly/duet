@@ -986,6 +986,7 @@ dependencies = [
 name = "duet-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs",
  "globset",
  "ignore",
@@ -1010,6 +1011,14 @@ dependencies = [
  "duet-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "duet-remote"
+version = "0.2.4"
+dependencies = [
+ "duet-core",
+ "tempfile",
 ]
 
 [[package]]

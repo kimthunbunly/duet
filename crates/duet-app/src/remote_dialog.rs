@@ -1,0 +1,387 @@
+//! Open Remote…: pick a host from `~/.ssh/config` (or type `user@host`), connect, then pick a
+//! folder on the server. Connecting and listing run on threads; the dialog never waits on the
+//! network.
+//!
+//! Keys: type to filter hosts, ↑↓ choose, Enter connects / goes into a folder, Backspace (with
+//! an empty path field) goes up, Ctrl/Cmd+Enter opens the folder shown, Esc goes back or closes.
+
+use crate::style::{self, c};
+use duet_core::pfs::{Fs, ProjectFs};
+use duet_core::remote::{self, ConnectError, RemoteFs, SshHost, Step};
+use duet_core::theme::ui as col;
+use egui::{Align2, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, pos2, vec2};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+
+pub enum RemoteAction {
+    /// Open this folder on this server as a project.
+    Open { host: String, root: PathBuf, fs: Fs },
+    Close,
+}
+
+enum ConnMsg {
+    Step(Step),
+    Done(Box<Result<RemoteFs, ConnectError>>),
+}
+
+/// A folder listing that finished on a thread.
+struct Listing {
+    dir: PathBuf,
+    result: Result<Vec<String>, String>,
+}
+
+enum Stage {
+    Hosts,
+    Connecting { host: String, step: Step, rx: Receiver<ConnMsg> },
+    Failed { host: String, msg: String },
+    Browse(Browse),
+}
+
+struct Browse {
+    host: String,
+    fs: Arc<RemoteFs>,
+    /// The folder shown; its listing may still be on the way.
+    dir: PathBuf,
+    folders: Option<Result<Vec<String>, String>>,
+    rx: Receiver<Listing>,
+    tx: std::sync::mpsc::Sender<Listing>,
+    sel: usize,
+    /// The path field: a folder to go to, typed.
+    typed: String,
+}
+
+impl Browse {
+    fn go(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        self.dir = dir.clone();
+        self.folders = None;
+        self.sel = 0;
+        self.typed = dir.display().to_string();
+        let (fs, tx, ctx) = (Arc::clone(&self.fs), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = fs
+                .read_dir(&dir)
+                .map(|es| {
+                    let mut names: Vec<String> = es.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect();
+                    // Hidden folders after the others.
+                    names.sort_by(|a, b| a.starts_with('.').cmp(&b.starts_with('.')).then_with(|| a.to_lowercase().cmp(&b.to_lowercase())));
+                    names
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Listing { dir, result });
+            ctx.request_repaint();
+        });
+    }
+}
+
+pub struct RemoteDialog {
+    hosts: Vec<SshHost>,
+    /// A message under the folder list (set by the window).
+    note: Option<String>,
+    query: String,
+    sel: usize,
+    stage: Stage,
+}
+
+impl RemoteDialog {
+    pub fn new() -> Self {
+        Self { hosts: remote::user_hosts(), note: None, query: String::new(), sel: 0, stage: Stage::Hosts }
+    }
+
+    pub fn note(&mut self, text: String) {
+        self.note = Some(text);
+    }
+
+    /// Hosts matching the filter.
+    fn matches(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        (0..self.hosts.len()).filter(|&i| q.is_empty() || self.hosts[i].alias.to_lowercase().contains(&q) || self.hosts[i].detail().to_lowercase().contains(&q)).collect()
+    }
+
+    fn connect(&mut self, host: String, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let (h, ctx2) = (host.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let step_tx = tx.clone();
+            let c3 = ctx2.clone();
+            let r = remote::connect(&h, &move |s| {
+                let _ = step_tx.send(ConnMsg::Step(s));
+                c3.request_repaint();
+            });
+            let _ = tx.send(ConnMsg::Done(Box::new(r)));
+            ctx2.request_repaint();
+        });
+        self.stage = Stage::Connecting { host, step: Step::Connecting, rx };
+    }
+
+    fn start_browse(&mut self, host: String, fs: RemoteFs, ctx: &egui::Context) {
+        let home = fs.home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let (tx, rx) = channel();
+        let mut b = Browse { host, fs: Arc::new(fs), dir: home.clone(), folders: None, rx, tx, sel: 0, typed: String::new() };
+        b.go(home, ctx);
+        self.stage = Stage::Browse(b);
+    }
+
+    /// Draws the dialog; returns what the user chose.
+    pub fn ui(&mut self, ctx: &egui::Context) -> Option<RemoteAction> {
+        // Thread results first.
+        let mut next: Option<Stage> = None;
+        let mut browse_with: Option<(String, RemoteFs)> = None;
+        match &mut self.stage {
+            Stage::Connecting { host, step, rx } => {
+                while let Ok(m) = rx.try_recv() {
+                    match m {
+                        ConnMsg::Step(s) => *step = s,
+                        ConnMsg::Done(r) => match *r {
+                            Ok(fs) => browse_with = Some((host.clone(), fs)),
+                            Err(e) => next = Some(Stage::Failed { host: host.clone(), msg: e.to_string() }),
+                        },
+                    }
+                }
+            }
+            Stage::Browse(b) => {
+                while let Ok(l) = b.rx.try_recv() {
+                    if l.dir == b.dir {
+                        b.folders = Some(l.result);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some((host, fs)) = browse_with {
+            self.start_browse(host, fs, ctx);
+        } else if let Some(s) = next {
+            self.stage = s;
+        }
+
+        // Taken before the text fields see them: Enter acts on the list, not the field.
+        let (esc, up, down, open_here, enter) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::COMMAND, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+            )
+        });
+        let mut act = None;
+        let width = 620.0f32.min(ctx.content_rect().width() - 40.0);
+        egui::Area::new(egui::Id::unique("duet-remote-dialog")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, style::TITLE_H + 12.0)).show(ctx, |ui| {
+            Frame::popup(ui.style()).fill(c(col::RAISED_BG)).stroke(Stroke::new(1.0, c(col::BORDER))).corner_radius(style::RADIUS_POPUP).inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(width);
+                act = match &self.stage {
+                    Stage::Hosts => self.hosts_ui(ui, esc, up, down, enter),
+                    Stage::Connecting { .. } | Stage::Failed { .. } => self.connecting_ui(ui, esc, enter),
+                    Stage::Browse(_) => self.browse_ui(ui, esc, up, down, enter, open_here),
+                };
+            });
+        });
+        act
+    }
+
+    fn title(ui: &mut egui::Ui, text: &str, sub: &str) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).size(15.0).color(c(col::TEXT)).strong());
+            ui.label(RichText::new(sub).size(12.0).color(c(col::DIM)));
+        });
+        ui.add_space(6.0);
+    }
+
+    fn hosts_ui(&mut self, ui: &mut egui::Ui, esc: bool, up: bool, down: bool, enter: bool) -> Option<RemoteAction> {
+        if esc {
+            return Some(RemoteAction::Close);
+        }
+        Self::title(ui, "Open Remote", "a folder on a server, over SSH");
+        let before = self.query.clone();
+        let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Host from ~/.ssh/config, or user@host").font(FontId::proportional(14.5)).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
+        r.request_focus();
+        if self.query != before {
+            self.sel = 0;
+        }
+        let m = self.matches();
+        if up {
+            self.sel = self.sel.saturating_sub(1);
+        }
+        if down && self.sel + 1 < m.len() {
+            self.sel += 1;
+        }
+        let typed = self.query.trim().to_string();
+        // A typed host that isn't in the list is offered as the first row.
+        let offer_typed = !typed.is_empty() && !self.hosts.iter().any(|h| h.alias == typed);
+        let mut chosen: Option<String> = None;
+        ui.add_space(6.0);
+        if offer_typed && row(ui, &format!("Connect to {typed}"), "", m.is_empty()) {
+            chosen = Some(typed.clone());
+        }
+        egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (k, &i) in m.iter().enumerate() {
+                let h = &self.hosts[i];
+                if row(ui, &h.alias, &h.detail(), k == self.sel) {
+                    chosen = Some(h.alias.clone());
+                }
+            }
+        });
+        if m.is_empty() && !offer_typed {
+            ui.label(RichText::new("No hosts in ~/.ssh/config: type user@host").color(c(col::DIM)));
+        }
+        if enter {
+            chosen = m.get(self.sel).map(|&i| self.hosts[i].alias.clone()).or_else(|| (!typed.is_empty()).then(|| typed.clone()));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Signs in with your SSH keys and agent · Linux x64 servers").size(11.5).color(c(col::DIM)));
+        if let Some(h) = chosen {
+            self.connect(h, ui.ctx());
+        }
+        None
+    }
+
+    fn connecting_ui(&mut self, ui: &mut egui::Ui, esc: bool, enter: bool) -> Option<RemoteAction> {
+        match &self.stage {
+            Stage::Connecting { host, step, .. } => {
+                Self::title(ui, host, "");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(step.label()).color(c(col::TEXT)));
+                });
+                if esc {
+                    // The thread finishes on its own; its answer is dropped.
+                    self.stage = Stage::Hosts;
+                }
+            }
+            Stage::Failed { host, msg } => {
+                let host = host.clone();
+                Self::title(ui, &host, "couldn't connect");
+                ui.label(RichText::new(msg).color(c(col::ERROR)));
+                ui.add_space(8.0);
+                let mut retry = enter;
+                ui.horizontal(|ui| {
+                    retry |= ui.button("Try again").clicked();
+                    if ui.button("Back").clicked() {
+                        self.stage = Stage::Hosts;
+                    }
+                });
+                if esc {
+                    self.stage = Stage::Hosts;
+                } else if retry {
+                    self.connect(host, ui.ctx());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn browse_ui(&mut self, ui: &mut egui::Ui, esc: bool, up: bool, down: bool, enter: bool, open_here: bool) -> Option<RemoteAction> {
+        let Stage::Browse(b) = &mut self.stage else { return None };
+        if esc {
+            self.stage = Stage::Hosts;
+            return None;
+        }
+        let ctx = ui.ctx().clone();
+        Self::title(ui, &b.host, "choose the project folder");
+        let field = ui.add(egui::TextEdit::singleline(&mut b.typed).font(FontId::monospace(13.0)).margin(Margin::symmetric(8, 6)).desired_width(f32::INFINITY));
+        let mut go: Option<PathBuf> = None;
+        let typing = field.has_focus();
+        if typing && enter {
+            go = Some(remote::ssh::resolve_remote_path(&b.typed, b.fs.home_dir().as_deref()));
+            field.surrender_focus();
+        }
+        if !typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
+            go = b.dir.parent().map(Path::to_path_buf);
+        }
+        ui.add_space(6.0);
+        let mut into: Option<String> = None;
+        let mut up_row = false;
+        match &b.folders {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Reading the folder…").color(c(col::DIM)));
+                });
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(e).color(c(col::ERROR)));
+                if b.dir.parent().is_some() && row(ui, "..", "up a folder", true) {
+                    up_row = true;
+                }
+            }
+            Some(Ok(folders)) => {
+                let n = folders.len() + usize::from(b.dir.parent().is_some());
+                if up && !typing {
+                    b.sel = b.sel.saturating_sub(1);
+                }
+                if down && !typing && b.sel + 1 < n {
+                    b.sel += 1;
+                }
+                let has_up = b.dir.parent().is_some();
+                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                    if has_up && row(ui, "..", "up a folder", b.sel == 0) {
+                        up_row = true;
+                    }
+                    for (k, name) in folders.iter().enumerate() {
+                        let i = k + usize::from(has_up);
+                        if row(ui, &format!("\u{f07b}  {name}"), "", b.sel == i) {
+                            into = Some(name.clone());
+                        }
+                    }
+                });
+                if folders.is_empty() {
+                    ui.label(RichText::new("No folders here").color(c(col::DIM)));
+                }
+                if enter && !typing {
+                    if has_up && b.sel == 0 {
+                        up_row = true;
+                    } else if let Some(name) = folders.get(b.sel - usize::from(has_up)) {
+                        into = Some(name.clone());
+                    }
+                }
+            }
+        }
+        if up_row {
+            go = b.dir.parent().map(Path::to_path_buf);
+        }
+        if let Some(name) = into {
+            go = Some(b.dir.join(name));
+        }
+        if let Some(n) = &self.note {
+            ui.add_space(6.0);
+            ui.label(RichText::new(n).color(c(col::WARN)));
+        }
+        ui.add_space(8.0);
+        let mut open = open_here;
+        ui.horizontal(|ui| {
+            let label = format!("Open {}", b.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| b.dir.display().to_string()));
+            open |= style::primary_button(ui, &label, 220.0).clicked();
+            let keys = if cfg!(target_os = "macos") { "⌘⏎" } else { "Ctrl+⏎" };
+            ui.label(RichText::new(format!("{keys} open · ⏎ into folder · ⌫ up · Esc back")).size(11.5).color(c(col::DIM)));
+        });
+        if open {
+            let fs: Fs = b.fs.clone();
+            return Some(RemoteAction::Open { host: b.host.clone(), root: b.dir.clone(), fs });
+        }
+        if let Some(d) = go {
+            b.go(d, &ctx);
+        }
+        None
+    }
+}
+
+/// One selectable row: a name and a dim detail. Returns whether it was clicked.
+fn row(ui: &mut egui::Ui, name: &str, detail: &str, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width(), 26.0));
+    if selected {
+        ui.painter().rect_filled(rect, style::RADIUS_CHIP, c(col::SELECTION_BG));
+        if ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp)) {
+            resp.scroll_to_me(None);
+        }
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, style::RADIUS_CHIP, c(col::HOVER_BG));
+    }
+    let cy = rect.center().y;
+    let w = ui.painter().text(pos2(rect.left() + 10.0, cy), Align2::LEFT_CENTER, name, FontId::proportional(13.5), c(col::TEXT)).width();
+    if !detail.is_empty() {
+        ui.painter().text(pos2(rect.left() + 10.0 + w + 12.0, cy), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), c(col::DIM));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}

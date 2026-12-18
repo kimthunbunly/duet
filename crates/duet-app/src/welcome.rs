@@ -6,6 +6,7 @@
 //!
 //! Keys as copane: ↑↓ (or k j), PgUp/PgDn, Enter opens, Delete removes from the list, o browses,
 //! . opens the current folder, 1–9 open that row, Esc quits (or goes back over the editor).
+//! r: Open Remote (a folder on a server over SSH).
 
 use crate::style::{self, c};
 use duet_core::config::short_path;
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub enum WelcomeAction {
     Open(PathBuf),
+    /// Open Remote: a folder on a server over SSH.
+    OpenRemote,
     Quit,
 }
 
@@ -143,6 +146,7 @@ impl Welcome {
             for ch in typed.chars() {
                 match ch {
                     'o' => act = self.browse(),
+                    'r' => act = Some(WelcomeAction::OpenRemote),
                     '.' if self.here => act = self.open_here(),
                     '1'..='9' => {
                         if let Some(p) = self.recent.get(ch as usize - '1' as usize).map(|r| r.path.clone()) {
@@ -187,6 +191,9 @@ impl Welcome {
         };
         if button(ui, "Open folder…", "o", true, &mut bx) {
             act = self.browse();
+        }
+        if button(ui, "Open remote…", "r", false, &mut bx) {
+            act = Some(WelcomeAction::OpenRemote);
         }
         if self.here {
             let at_home = self.too_big(&self.cwd);

@@ -26,6 +26,8 @@ pub struct ProjectTab {
 pub enum ProjectReq {
     Switch(usize),
     Open(PathBuf),
+    /// Show Open Remote (a folder on a server over SSH).
+    OpenRemote,
     /// Close the tab at this index (the shell asks that project about unsaved work first).
     Close(usize),
 }
@@ -106,6 +108,7 @@ impl CopaneApp {
                 }
             }
             "project.open" => self.open_recent_page(true),
+            "project.openRemote" => self.project_req = Some(ProjectReq::OpenRemote),
             "project.close" => self.request_close(ctx),
             _ => return false,
         }

@@ -1590,6 +1590,7 @@ impl CopaneApp {
         match act {
             Some(crate::welcome::WelcomeAction::Open(p)) if self.recent_new_tab => self.project_req = Some(ProjectReq::Open(p)),
             Some(crate::welcome::WelcomeAction::Open(p)) => self.leave(Leave::Folder(p), ctx),
+            Some(crate::welcome::WelcomeAction::OpenRemote) => self.project_req = Some(ProjectReq::OpenRemote),
             Some(crate::welcome::WelcomeAction::Quit) => {}
             None => self.recent_page = Some(page),
         }
