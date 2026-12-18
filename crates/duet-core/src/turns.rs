@@ -63,6 +63,11 @@ fn read(fs: &Fs, path: &Path) -> Option<String> {
 impl TurnLog {
     pub fn new(fs: Fs, root: &Path) -> Self {
         let repo = GitRepo::discover(&fs, root);
+        Self::with_repo(fs, repo)
+    }
+
+    /// With the repository already found (opening a project finds it once for everything).
+    pub fn with_repo(fs: Fs, repo: Option<GitRepo>) -> Self {
         Self {
             fs,
             turns: vec![],

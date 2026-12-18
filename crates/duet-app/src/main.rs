@@ -35,7 +35,7 @@ fn resolve_args() -> Result<Option<(PathBuf, Option<PathBuf>)>, String> {
         std::process::exit(0);
     }
     if matches!(arg.as_deref(), Some("--help" | "-h")) {
-        println!("duet [folder | file]\n\nOpens the folder or the file in its project. With neither, the welcome page\n(recent folders), or the current folder when startup.welcome is false.");
+        println!("duet [folder | file | ssh://host/path]\n\nOpens the folder or the file in its project. With neither, the welcome page\n(recent folders), or the current folder when startup.welcome is false.\nssh://host/path opens a folder on a server (host as in ~/.ssh/config).");
         std::process::exit(0);
     }
     let Some(arg) = arg else { return Ok(None) };
@@ -213,12 +213,24 @@ impl eframe::App for Shell {
     }
 }
 
+/// `ssh://host/abs/path` (or `ssh://host` for the home folder): a folder on a server.
+fn remote_arg(arg: &str) -> Option<(String, PathBuf)> {
+    let rest = arg.strip_prefix("ssh://")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    (!host.is_empty()).then(|| (host.to_string(), PathBuf::from(path)))
+}
+
 fn main() -> eframe::Result {
     // Started by ssh to ask the user something (a passphrase): ask the window, then exit.
     if let Some(code) = duet_core::remote::askpass::run_if_asked() {
         std::process::exit(code);
     }
-    let args = match resolve_args() {
+    let remote_start = std::env::args().nth(1).as_deref().and_then(remote_arg);
+    let args = if remote_start.is_some() { Ok(None) } else { resolve_args() };
+    let args = match args {
         Ok(v) => v,
         Err(e) => {
             eprintln!("duet: {e}");
@@ -230,6 +242,7 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| dirs::home_dir().unwrap_or_default());
     let welcome_on = duet_core::config::load_config(&duet_core::config::config_read_path()).0.startup.welcome;
     let start: Result<(PathBuf, Option<PathBuf>), ()> = match (args, restored.as_ref().and_then(|r| r.root.clone())) {
+        _ if remote_start.is_some() => Err(()),
         (Some(a), _) => Ok(a),
         (None, Some(root)) if root.is_dir() => Ok((root, None)),
         (None, _) if welcome_on => Err(()),
@@ -266,9 +279,35 @@ fn main() -> eframe::Result {
                 }
                 Err(()) => {
                     style::install(&cc.egui_ctx);
-                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), remote: None, _updates: updates() }
+                    // ssh://host/path: connect (asking in the dialog), then open it; an empty path
+                    // picks a folder from the home folder.
+                    let remote = remote_start.map(|(host, path)| {
+                        if path.as_os_str().is_empty() {
+                            let mut d = remote_dialog::RemoteDialog::new();
+                            d.connect_to(&host, &cc.egui_ctx);
+                            d
+                        } else {
+                            remote_dialog::RemoteDialog::open_at(&host, &path, &cc.egui_ctx)
+                        }
+                    });
+                    Shell { projects: vec![], active: 0, welcome: Some(welcome::Welcome::new(duet_core::state::load_recent(), cwd, true)), remote, _updates: updates() }
                 }
             }))
         }),
     )
+}
+
+#[cfg(test)]
+mod remote_arg_tests {
+    use super::remote_arg;
+    use std::path::PathBuf;
+
+    #[test]
+    fn ssh_urls() {
+        assert_eq!(remote_arg("ssh://box/srv/app"), Some(("box".into(), PathBuf::from("/srv/app"))));
+        assert_eq!(remote_arg("ssh://dev@10.0.0.2/home/dev"), Some(("dev@10.0.0.2".into(), PathBuf::from("/home/dev"))));
+        assert_eq!(remote_arg("ssh://box"), Some(("box".into(), PathBuf::new())));
+        assert_eq!(remote_arg("ssh://"), None);
+        assert_eq!(remote_arg("./src"), None);
+    }
 }

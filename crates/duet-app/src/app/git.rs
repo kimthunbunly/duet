@@ -121,9 +121,9 @@ pub struct GitState {
 
 impl GitState {
     /// Git runs where `fs` is: on this machine, or on the server.
-    pub fn new(fs: &Fs, root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
+    /// `repo`: the project's repository, found by the caller (once, for everything).
+    pub fn new(fs: &Fs, root: &Path, repo: Option<GitRepo>, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
         let (tx, rx) = channel();
-        let repo = GitRepo::discover(fs, root);
         let mut g = Self {
             repos: repo.iter().cloned().collect(),
             main: repo.clone(),

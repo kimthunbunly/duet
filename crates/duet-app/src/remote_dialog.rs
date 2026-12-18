@@ -112,6 +112,11 @@ impl RemoteDialog {
         Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts, goal: Goal::Browse }
     }
 
+    /// Connect to `host` now, then pick a folder.
+    pub fn connect_to(&mut self, host: &str, ctx: &egui::Context) {
+        self.connect(host.to_string(), ctx);
+    }
+
     /// Connect to `host` and open `root` there (a recent project): ssh's questions are asked
     /// here.
     pub fn open_at(host: &str, root: &Path, ctx: &egui::Context) -> Self {

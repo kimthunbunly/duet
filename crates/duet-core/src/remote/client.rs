@@ -129,10 +129,29 @@ impl Conn {
     }
 
     /// Send a request and wait for its answer.
+    /// Requests made so far (to count round trips).
+    pub fn requests(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
+    }
+
     pub fn call(&self, req: Req) -> io::Result<Value> {
         if !self.is_alive() {
             return Err(lost());
         }
+        // DUET_REMOTE_TRACE=1: each request, its time, and whether the UI thread waited on it.
+        let trace = std::env::var_os("DUET_REMOTE_TRACE").map(|_| {
+            let op = serde_json::to_value(&req).ok().and_then(|v| v.get("op")?.as_str().map(str::to_string)).unwrap_or_default();
+            (op, std::time::Instant::now())
+        });
+        let r = self.call_inner(req);
+        if let Some((op, t)) = trace {
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            eprintln!("[remote] {op:<18} {:>7.1} ms  {}", t.elapsed().as_secs_f64() * 1000.0, if thread == "main" { "UI THREAD" } else { "" });
+        }
+        r
+    }
+
+    fn call_inner(&self, req: Req) -> io::Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -247,6 +266,20 @@ impl ProjectFs for RemoteFs {
 
     fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         self.unit(Req::Write { path: path.into(), data: proto::encode_bytes(data) })
+    }
+
+    fn read_with_meta(&self, path: &Path) -> io::Result<(Vec<u8>, Meta)> {
+        #[derive(serde::Deserialize)]
+        struct Got {
+            data: String,
+            meta: WireMeta,
+        }
+        let got: Got = self.conn().call_as(Req::ReadMeta { path: path.into() })?;
+        Ok((proto::decode_bytes(&got.data)?, got.meta.into()))
+    }
+
+    fn save(&self, path: &Path, data: &[u8]) -> io::Result<Meta> {
+        self.conn().call_as::<WireMeta>(Req::Save { path: path.into(), data: proto::encode_bytes(data) }).map(Into::into)
     }
 
     fn stat(&self, path: &Path) -> io::Result<Meta> {
@@ -571,5 +604,58 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(!conn.is_alive());
         assert_eq!(conn.call(Req::Hello).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(test)]
+mod round_trips {
+    use super::*;
+    use crate::pfs::Fs;
+
+    /// Round trips each everyday action makes on a server (each costs the link's latency).
+    #[test]
+    #[ignore]
+    fn count() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        for dir in ["src/a/b", "src/c", "web/components", "docs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for f in ["src/main.rs", "src/a/x.rs", "src/a/b/y.rs", "src/c/z.rs", "web/components/App.tsx", "web/package.json", "docs/README.md", "Cargo.toml", "README.md"] {
+            std::fs::write(root.join(f), "x\n").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(root.join("web/.gitignore"), "dist/\n").unwrap();
+        let (to_r, to_w) = io::pipe().unwrap();
+        let (from_r, from_w) = io::pipe().unwrap();
+        std::thread::spawn(move || crate::remote::server::serve(std::io::BufReader::new(to_r), from_w, "t"));
+        let remote = Arc::new(RemoteFs::new("box", Conn::new(from_r, to_w)).unwrap());
+        let fs: Fs = remote.clone();
+        let n = || remote.conn().requests();
+        let mut last = n();
+        let mut step = |what: &str| {
+            let now = n();
+            println!("{what:<34} {:>3} round trips", now - last);
+            last = now;
+        };
+        let mut tree = crate::tree::TreeModel::new(fs.clone(), &root, false);
+        step("tree: first listing");
+        tree.expand(&root.join("src"));
+        step("tree: expand src");
+        tree.expand(&root.join("src/a"));
+        step("tree: expand src/a");
+        let mut bufs = crate::buffers::BufferStore::new(fs.clone(), &root);
+        step("buffers: new");
+        let id = bufs.open(&root.join("src/main.rs")).unwrap();
+        step("open a file");
+        bufs.by_id_mut(id).unwrap().text.set_text("y\n");
+        bufs.save(id, false).unwrap();
+        step("save it");
+        tree.on_fs_changes(&[root.join("src/main.rs")]);
+        step("a change event (1 file)");
+        let _ = crate::git::GitRepo::discover(&fs, &root);
+        step("git: find the repository");
+        let _ = crate::ai::detect_services(&fs, &root);
+        step("AI pane: detect dev servers");
     }
 }

@@ -81,7 +81,7 @@ pub fn encode_for_disk(text: &str, eol: Eol) -> String {
 }
 
 pub fn load_file(fs: &dyn ProjectFs, path: &Path) -> Result<LoadedFile, FileError> {
-    let bytes = fs.read(path)?;
+    let (bytes, meta) = fs.read_with_meta(path)?;
     let name = path.display().to_string();
     if bytes.contains(&0) {
         return Err(FileError::Binary(name));
@@ -90,7 +90,7 @@ pub fn load_file(fs: &dyn ProjectFs, path: &Path) -> Result<LoadedFile, FileErro
     let body = if bom { &bytes[3..] } else { &bytes[..] };
     let raw = std::str::from_utf8(body).map_err(|_| FileError::NotUtf8(name))?;
     let (text, eol, sanitized) = decode_for_buffer(raw);
-    let mtime = fs.stat(path).ok().and_then(|m| m.mtime);
+    let mtime = meta.mtime;
     let hash = hash_text(&text);
     Ok(LoadedFile { text, eol, sanitized, bom, mtime, hash })
 }
@@ -102,12 +102,8 @@ pub fn save_file(fs: &dyn ProjectFs, path: &Path, text: &str, eol: Eol, bom: boo
         data.extend_from_slice(&[0xef, 0xbb, 0xbf]);
     }
     data.extend_from_slice(encode_for_disk(text, eol).as_bytes());
-    if let Some(dir) = path.parent() {
-        fs.create_dir_all(dir)?;
-    }
     // Keep the file's permissions: write in place when it exists (rename would replace the inode).
-    fs.write(path, &data)?;
-    let mtime = fs.stat(path).ok().and_then(|m| m.mtime);
+    let mtime = fs.save(path, &data)?.mtime;
     Ok((mtime, hash_text(text)))
 }
 

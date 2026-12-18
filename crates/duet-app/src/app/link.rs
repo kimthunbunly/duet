@@ -78,7 +78,8 @@ impl CopaneApp {
         self.watcher = crate::watcher::FileWatcher::start(&self.fs, &root, ctx.clone()).ok();
         self.lsp.mgr.shutdown();
         self.lsp = super::lsp::LspState::new(&self.fs, &root, &self.config, ctx);
-        self.git = super::git::GitState::new(&self.fs, &root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
+        // The repository is found again, off the UI thread (the git panel's rescan does it).
+        self.git = super::git::GitState::new(&self.fs, &root, None, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.tree.refresh_all();
         self.forget_file_list();
         let host = fs.host().unwrap_or_default().to_string();

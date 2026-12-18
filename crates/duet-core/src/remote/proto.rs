@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bumped when a request or answer changes shape; Duet refuses a helper that answers another.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -37,6 +37,10 @@ pub enum Req {
     Run { spec: crate::pfs::RunSpec },
     ScanRepos { root: PathBuf, depth: u8, submodules: bool },
     Search { root: PathBuf, opts: crate::project_search::SearchOptions },
+    /// read + stat.
+    ReadMeta { path: PathBuf },
+    /// create_dir_all(parent) + write + stat.
+    Save { path: PathBuf, data: String },
     /// A request a crate above duet-core answers (the language server lookup: duet-lsp).
     Ext { name: String, args: serde_json::Value },
     ChooseFormatters { path: PathBuf, root: PathBuf, setting: crate::config::Formatter, lsp: bool },

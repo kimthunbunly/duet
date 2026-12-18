@@ -67,6 +67,22 @@ pub trait ProjectFs: Send + Sync {
     /// Follows symlinks.
     fn stat(&self, path: &Path) -> io::Result<Meta>;
 
+    /// A file's bytes and what it looked like when read: one round trip on a server.
+    fn read_with_meta(&self, path: &Path) -> io::Result<(Vec<u8>, Meta)> {
+        let bytes = self.read(path)?;
+        Ok((bytes, self.stat(path)?))
+    }
+
+    /// Save a file: its folder made if missing, written in place, and what it looks like now
+    /// (one round trip on a server).
+    fn save(&self, path: &Path, data: &[u8]) -> io::Result<Meta> {
+        if let Some(dir) = path.parent() {
+            self.create_dir_all(dir)?;
+        }
+        self.write(path, data)?;
+        self.stat(path)
+    }
+
     /// Doesn't follow symlinks.
     fn lstat(&self, path: &Path) -> io::Result<Meta>;
 

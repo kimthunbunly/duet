@@ -72,12 +72,12 @@ struct FileView {
 
 impl ReviewState {
     /// `key`: what the saved review is filed under (see `state_key`).
-    pub fn new(fs: duet_core::pfs::Fs, root: &Path, key: &Path) -> Self {
+    pub fn new(fs: duet_core::pfs::Fs, key: &Path, repo: Option<duet_core::git::GitRepo>) -> Self {
         let state_path = review_state_path(key);
         let mut review = AiReview::default();
         review.load(&state_path);
         Self {
-            turns: TurnLog::new(fs, root),
+            turns: TurnLog::with_repo(fs, repo),
             review,
             state_path,
             last_save: Instant::now(),

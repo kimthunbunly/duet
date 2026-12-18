@@ -230,16 +230,18 @@ impl CopaneApp {
         let wrap = config.editor.word_wrap;
         let local = fs.is_local();
         let tree = TreeModel::new(fs.clone(), &root, config.tree.show_ignored);
-        let ai = AiPane::new(fs.clone(), root.clone(), config.ai.clone(), ctx.clone());
+        // Found once for the git panel, the AI pane and the AI's turns (a round trip on a server).
+        let repo = duet_core::git::GitRepo::discover(&fs, &root);
+        let ai = AiPane::new(fs.clone(), root.clone(), repo.clone(), config.ai.clone(), ctx.clone());
         let mut app = Self {
             ai,
-            rv: review::ReviewState::new(fs.clone(), &root, &state_key(&fs, &root)),
+            rv: review::ReviewState::new(fs.clone(), &state_key(&fs, &root), repo.clone()),
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
             nav: duet_core::nav::NavHistory::new(),
             fmt_job: None,
             ctx: ctx.clone(),
-            git: git::GitState::new(&fs, &root, ctx, config.git.scan_depth, config.git.detect_submodules),
+            git: git::GitState::new(&fs, &root, repo, ctx, config.git.scan_depth, config.git.detect_submodules),
             recent_cmds: vec![],
             lsp: lsp::LspState::new(&fs, &root, &config, ctx),
             caret_rect: None,
@@ -735,11 +737,12 @@ impl CopaneApp {
         self.watcher = FileWatcher::start(&self.fs, &root, ctx.clone()).ok();
         self.forget_file_list();
         self.ai.shutdown();
-        self.ai = AiPane::new(self.fs.clone(), root.clone(), self.config.ai.clone(), ctx.clone());
+        let repo = duet_core::git::GitRepo::discover(&self.fs, &root);
+        self.ai = AiPane::new(self.fs.clone(), root.clone(), repo.clone(), self.config.ai.clone(), ctx.clone());
         let old = self.root.clone();
         self.rv.save_now(&old);
-        self.rv = review::ReviewState::new(self.fs.clone(), &root, &root);
-        self.git = git::GitState::new(&self.fs, &root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
+        self.rv = review::ReviewState::new(self.fs.clone(), &root, repo.clone());
+        self.git = git::GitState::new(&self.fs, &root, repo, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&self.fs, &root, &self.config, ctx);
         self.root = root;

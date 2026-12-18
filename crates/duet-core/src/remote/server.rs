@@ -155,6 +155,11 @@ impl Server {
                 fs.write(&path, &proto::decode_bytes(&data)?)?;
                 Value::Null
             }
+            Req::ReadMeta { path } => {
+                let (bytes, meta) = fs.read_with_meta(&path)?;
+                json!({ "data": proto::encode_bytes(&bytes), "meta": to_json(serde_json::to_value(WireMeta::from(meta)))? })
+            }
+            Req::Save { path, data } => to_json(serde_json::to_value(WireMeta::from(fs.save(&path, &proto::decode_bytes(&data)?)?)))?,
             Req::Stat { path } => to_json(serde_json::to_value(WireMeta::from(fs.stat(&path)?)))?,
             Req::Lstat { path } => to_json(serde_json::to_value(WireMeta::from(fs.lstat(&path)?)))?,
             Req::ReadDir { path } => {
