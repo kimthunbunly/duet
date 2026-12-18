@@ -850,6 +850,79 @@ impl CopaneApp {
         true
     }
 
+    /// The repository dropdown: the shown one (its branch, changed files), and the list to
+    /// choose from, the shown one checked. Returns the one chosen.
+    fn repo_select(&self, ui: &mut egui::Ui, current: &Path) -> Option<PathBuf> {
+        use egui::{Align2, FontId, Rect, pos2};
+        let info = |top: &Path| self.git.repo_info.get(top).cloned().unwrap_or((0, None));
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        let resp = resp.on_hover_text(format!("{} repositories: choose one (n / Shift+N)", self.git.repos.len()));
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let p = ui.painter();
+        p.rect_filled(rect, style::RADIUS_CONTROL, if resp.hovered() || open { c(col::SELECTION_BG) } else { c(col::SEGMENT_BG) });
+        p.rect_stroke(rect, style::RADIUS_CONTROL, egui::Stroke::new(1.0, if open { c(col::BORDER_FOCUSED) } else { c(col::BORDER) }), egui::StrokeKind::Inside);
+        let y = rect.center().y;
+        p.text(pos2(rect.left() + 9.0, y), Align2::LEFT_CENTER, style::icon::REPO, FontId::monospace(13.0), c(col::DIM));
+        let (n, branch) = info(current);
+        let right = p.text(pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, style::icon::CHEVRON_DOWN, FontId::monospace(13.0), c(col::DIM));
+        let mut text_right = right.left() - 6.0;
+        if n > 0 {
+            let b = p.text(pos2(text_right, y), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(11.0), c(col::DIM));
+            text_right = b.left() - 6.0;
+        }
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&self.git.repo_name(current), 0.0, egui::TextFormat::simple(FontId::proportional(13.0), c(col::TEXT)));
+        if let Some(b) = &branch {
+            job.append(&format!("{} {}", style::icon::BRANCH, b.name), 8.0, egui::TextFormat::simple(FontId::proportional(12.0), c(col::DIM)));
+        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_right - rect.left() - 28.0);
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(rect.left() + 28.0, y - g.size().y / 2.0), g, c(col::TEXT));
+        let mut chosen = None;
+        egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(rect.width())
+            .gap(2.0)
+            .show(|ui| {
+                ui.set_width(rect.width() - 12.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for r in &self.git.repos {
+                        let (n, branch) = info(&r.top);
+                        let on = r.top == current;
+                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(row, style::RADIUS_CONTROL, c(col::SELECTION_BG));
+                        }
+                        let y = row.center().y;
+                        if on {
+                            p.text(pos2(row.left() + 8.0, y), Align2::LEFT_CENTER, style::icon::CHECK, FontId::monospace(13.0), c(col::ACCENT));
+                        }
+                        let mut right = row.right() - 8.0;
+                        if n > 0 {
+                            right = p.text(pos2(right, y), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(11.0), c(col::DIM)).left() - 8.0;
+                        }
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&self.git.repo_name(&r.top), 0.0, egui::TextFormat::simple(FontId::proportional(13.0), c(col::TEXT)));
+                        if let Some(b) = &branch {
+                            job.append(&format!("{} {}", style::icon::BRANCH, b.name), 8.0, egui::TextFormat::simple(FontId::proportional(12.0), c(col::DIM)));
+                        }
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(right - row.left() - 28.0);
+                        let g = ui.painter().layout_job(job);
+                        let at = Rect::from_min_size(pos2(row.left() + 28.0, y - g.size().y / 2.0), g.size());
+                        ui.painter().galley(at.min, g, c(col::TEXT));
+                        if resp.on_hover_text(r.top.display().to_string()).clicked() {
+                            if !on {
+                                chosen = Some(r.top.clone());
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        chosen
+    }
+
     /// Source control: choose repository. Each with its branch and changed files.
     fn pick_repo(&mut self) {
         use super::tree_ops::{MenuAction, MenuItem};
@@ -864,11 +937,13 @@ impl CopaneApp {
             .map(|r| {
                 let (n, b) = self.git.repo_info.get(&r.top).cloned().unwrap_or((0, None));
                 let branch = b.map(|b| format!("  {} {}", style::icon::BRANCH, b.name)).unwrap_or_default();
-                MenuItem { label: format!("{}{branch}", self.git.repo_name(&r.top)), hint: if n > 0 { format!("● {n}") } else { String::new() }, enabled: true, action: MenuAction::ScmRepo(r.top.clone()) }
+                let check = if self.git.repo.as_ref().is_some_and(|c| c.top == r.top) { style::icon::CHECK } else { " " };
+                MenuItem { label: format!("{check}  {}{branch}", self.git.repo_name(&r.top)), hint: if n > 0 { format!("● {n}") } else { String::new() }, enabled: true, action: MenuAction::ScmRepo(r.top.clone()) }
             })
             .collect();
+        let cur = self.git.repo.as_ref().and_then(|c| self.git.repos.iter().position(|r| r.top == c.top)).unwrap_or(0);
         let at = self.ctx.content_rect().center() - vec2(160.0, 80.0);
-        self.modal = Some(Modal::Menu { at, items, selected: Some(0) });
+        self.modal = Some(Modal::Menu { at, items, selected: Some(cur) });
     }
 
     pub(super) fn show_repo(&mut self, top: PathBuf) {
@@ -1336,23 +1411,12 @@ impl CopaneApp {
         let mut action: Action = None;
         self.scm_keys(ui);
         Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-            // Several repositories: a tab each, with its count of changed files.
+            // Several repositories: a dropdown to choose one.
             if self.git.repos.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for r in self.git.repos.clone() {
-                        let n = self.git.repo_info.get(&r.top).map_or(0, |(n, _)| *n);
-                        let label = format!("{}{}", self.git.repo_name(&r.top), if n > 0 { format!(" {n}") } else { String::new() });
-                        let on = r.top == repo_top;
-                        let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { c(col::TEXT) } else { c(col::DIM) }))
-                            .fill(if on { c(col::SEGMENT_BG) } else { Color32::TRANSPARENT });
-                        if ui.add(b).on_hover_text("Show this repository (n / Shift+N)").clicked() {
-                            let top = r.top.clone();
-                            action = Some(Box::new(move |a: &mut Self| a.git.switch_repo(&top)));
-                        }
-                    }
-                });
-                ui.add_space(4.0);
+                if let Some(top) = self.repo_select(ui, &repo_top) {
+                    action = Some(Box::new(move |a: &mut Self| a.git.switch_repo(&top)));
+                }
+                ui.add_space(6.0);
             }
             // Commit message.
             let msg_id = egui::Id::unique("duet-commit-message");
