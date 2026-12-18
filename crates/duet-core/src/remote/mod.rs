@@ -4,6 +4,7 @@
 pub mod askpass;
 pub mod client;
 pub mod proto;
+pub mod pty;
 pub mod server;
 pub mod ssh;
 pub mod ssh_config;

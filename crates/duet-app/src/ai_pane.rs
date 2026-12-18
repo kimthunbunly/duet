@@ -251,11 +251,26 @@ impl AiPane {
     }
 
     fn spawn(&self, kind: &Kind, cwd: &Path, size: (u16, u16), cell: &Cell) -> Result<Terminal, String> {
-        if let Some(host) = self.fs.host() {
-            return Err(format!("Terminals for projects on {host} will run on the server: not yet"));
-        }
-        let (program, args, mut env) = match kind {
-            Kind::Agent { command, args, claude_session } => {
+        // A server's project: everything runs there, in a terminal ssh opens.
+        let remote = self.fs.host().map(|host| {
+            use duet_core::remote::pty::{RemoteRun, ssh_command};
+            let run = match kind {
+                Kind::Agent { command, args, claude_session } => RemoteRun::Exec {
+                    command: command.clone(),
+                    args: match claude_session {
+                        Some(id) => ai::claude_args(args, id),
+                        None => args.clone(),
+                    },
+                },
+                Kind::Terminal | Kind::Service { .. } => RemoteRun::Shell,
+            };
+            ssh_command(host, cwd, &run)
+        });
+        // ssh itself runs here: in a folder of this machine.
+        let local_cwd = if remote.is_some() { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) } else { cwd.to_path_buf() };
+        let (program, args, mut env) = match (remote, kind) {
+            (Some((program, args)), _) => (program, args, HashMap::new()),
+            (None, Kind::Agent { command, args, claude_session }) => {
                 let exe = duet_term::which(command, cwd).ok_or_else(|| format!("\"{command}\" not found in PATH"))?;
                 let args = match claude_session {
                     Some(id) => ai::claude_args(args, id),
@@ -263,7 +278,7 @@ impl AiPane {
                 };
                 (exe.to_string_lossy().into_owned(), args, HashMap::new())
             }
-            Kind::Terminal | Kind::Service { .. } => {
+            (None, Kind::Terminal | Kind::Service { .. }) => {
                 // The shell marks its commands (OSC 133): the tab knows when one ends.
                 let sh = duet_term::shell_command();
                 (sh.program, sh.args, sh.env)
@@ -280,7 +295,7 @@ impl AiPane {
         let t = Terminal::spawn(SpawnOptions {
             program,
             args,
-            cwd: cwd.to_path_buf(),
+            cwd: local_cwd,
             env,
             cols: size.0,
             rows: size.1,
@@ -649,15 +664,6 @@ impl AiPane {
     /// Enter reaches it: the turn's snapshot must come before the AI can touch any file.
     pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, events: &[Event], on_submit: &mut dyn FnMut(String)) -> PaneOutput {
         let mut out = PaneOutput::default();
-        if let Some(host) = self.fs.host() {
-            // Agents and terminals would run here, on this Mac: on a server they come next.
-            let rect = ui.available_rect_before_wrap();
-            ui.painter().rect_filled(rect, 0.0, c(col::AI_BG));
-            let msg = format!("The AI and terminals for projects on {host} will run on the server.\nThat's the next step of remote support: for now, edit files here.");
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), c(col::DIM));
-            ui.allocate_rect(rect, Sense::hover());
-            return out;
-        }
         let cell = self.cell();
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         let menu_was_open = self.menu_open;

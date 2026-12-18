@@ -59,4 +59,33 @@ fn passphrase_and_host_key_through_askpass() {
     }
     println!("watch saw {seen:?}");
     assert!(seen.contains(&home.join("project/src/new.rs")));
+
+    // Terminals on the server, as the AI pane opens them (ssh -tt on the shared connection).
+    use duet_core::remote::pty::{RemoteRun, ssh_command};
+    let project = home.join("project");
+    let run_it = |run: &RemoteRun, input: &str| {
+        use std::io::Write;
+        let (prog, args) = ssh_command(&host, &project, run);
+        let mut child = std::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+    };
+    let (code, out) = run_it(&RemoteRun::Exec { command: "sh".into(), args: vec!["-c".into(), "pwd; echo \"term=$TERM color=$COLORTERM\"; tty".into()] }, "");
+    println!("exec: {out}");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("/home/dev/project") && out.contains("color=truecolor") && out.contains("/dev/pts/"), "{out}");
+    let (code, out) = run_it(&RemoteRun::Exec { command: "claude".into(), args: vec![] }, "");
+    println!("missing: {out}");
+    assert_eq!(code, Some(127));
+    assert!(out.contains("claude is not installed on this server"), "{out}");
+    let (_, out) = run_it(&RemoteRun::Shell, "echo here=$(pwd)\nexit\n");
+    println!("shell: {out}");
+    assert!(out.contains("here=/home/dev/project"), "{out}");
 }
