@@ -62,13 +62,15 @@ fn read(fs: &Fs, path: &Path) -> Option<String> {
 
 impl TurnLog {
     pub fn new(fs: Fs, root: &Path) -> Self {
+        // Git runs on this machine: a server's files go without the snapshot.
+        let repo = if fs.is_local() { GitRepo::discover(root) } else { None };
         Self {
             fs,
             turns: vec![],
             current: None,
             snapshot: None,
             next_id: 1,
-            repo: GitRepo::discover(root),
+            repo,
             own_writes: HashMap::new(),
             version: 0,
         }

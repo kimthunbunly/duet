@@ -67,7 +67,7 @@ struct Shell {
 
 impl Shell {
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
-        if let Some(i) = self.projects.iter().position(|p| p.root() == root) {
+        if let Some(i) = self.projects.iter().position(|p| p.host().is_none() && p.root() == root) {
             self.switch(i);
             return;
         }
@@ -81,13 +81,22 @@ impl Shell {
         match dialog.ui(ctx) {
             Some(remote_dialog::RemoteAction::Close) => self.remote = None,
             Some(remote_dialog::RemoteAction::Open { host, root, fs }) => {
-                // Projects on a server open in the next step of remote support; until then the
-                // dialog says so and stays.
-                let _ = fs;
-                dialog.note(format!("Opening {host}:{} as a project isn't ready yet: the file tree, terminal and AI on the server come next.", root.display()));
+                self.remote = None;
+                self.open_remote(ctx, &host, root, fs);
             }
             None => {}
         }
+    }
+
+    /// A folder on a server, over the connection Open Remote made.
+    fn open_remote(&mut self, ctx: &egui::Context, host: &str, root: PathBuf, fs: duet_core::pfs::Fs) {
+        if let Some(i) = self.projects.iter().position(|p| p.host() == Some(host) && p.root() == root) {
+            self.switch(i);
+            return;
+        }
+        self.welcome = None;
+        self.projects.push(app::CopaneApp::new_remote(ctx, fs, root));
+        self.switch(self.projects.len() - 1);
     }
 
     fn switch(&mut self, i: usize) {

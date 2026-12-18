@@ -16,6 +16,8 @@ use std::path::PathBuf;
 pub struct ProjectTab {
     pub name: String,
     pub root: PathBuf,
+    /// The server the project is on (None: this machine).
+    pub host: Option<String>,
     /// An agent finished or waits for you.
     pub attention: Option<StretchEnd>,
     pub dirty: bool,
@@ -35,8 +37,15 @@ pub enum ProjectReq {
 impl CopaneApp {
     pub fn tab(&self) -> ProjectTab {
         ProjectTab {
-            name: self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.display().to_string()),
+            name: {
+                let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.display().to_string());
+                match self.fs.host() {
+                    Some(h) => format!("{h}: {name}"),
+                    None => name,
+                }
+            },
             root: self.root.clone(),
+            host: self.fs.host().map(str::to_string),
             attention: self.ai.attention(),
             dirty: self.buffers.has_dirty(),
         }
@@ -44,6 +53,11 @@ impl CopaneApp {
 
     pub fn root(&self) -> &std::path::Path {
         &self.root
+    }
+
+    /// The server the project is on (None: this machine).
+    pub fn host(&self) -> Option<&str> {
+        self.fs.host()
     }
 
     /// Unsaved work that hasn't been settled by the quit question.
@@ -130,7 +144,11 @@ impl CopaneApp {
             let w = (g.size().x + 44.0 + if single { 0.0 } else { 16.0 }).min(max_w);
             let r = Rect::from_min_size(pos2(x, cy - 13.0), vec2(w, 26.0));
             let resp = ui.interact(r, ui.scope_id().with(("project-tab", i)), Sense::click());
-            let tip = format!("{}{}", crate::short_root(&t.root), if single { "\nOpen another folder" } else { "" });
+            let place = match &t.host {
+                Some(h) => format!("{h}:{}", t.root.display()),
+                None => crate::short_root(&t.root),
+            };
+            let tip = format!("{place}{}", if single { "\nOpen another folder" } else { "" });
             let resp = resp.on_hover_text(tip);
             let p = ui.painter();
             if active && !single {

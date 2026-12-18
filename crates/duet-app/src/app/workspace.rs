@@ -60,20 +60,27 @@ impl CopaneApp {
             Leave::CloseProject => self.closed = true,
             Leave::Folder(dir) => {
                 // Open in another tab already: go there.
-                if let Some(i) = self.project_tabs.iter().position(|t| t.root == dir && t.root != self.root) {
+                if let Some(i) = self.project_tabs.iter().position(|t| t.host.is_none() && t.root == dir && (t.root != self.root || !self.fs.is_local())) {
                     self.project_req = Some(super::ProjectReq::Switch(i));
-                } else if dir != self.root {
+                } else if dir != self.root || !self.fs.is_local() {
                     self.switch_root(dir, ctx);
                 }
             }
             Leave::Restart => {
                 let active = self.buffers.active().map(|b| b.path.clone());
-                let projects = self.project_tabs.iter().map(|t| t.root.clone()).filter(|r| *r != self.root).collect();
-                let st = RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: self.ai.snapshot(), projects };
+                // Projects on servers aren't brought back (they'd need signing in again).
+                let local = self.fs.is_local();
+                let projects = self.project_tabs.iter().filter(|t| t.host.is_none() && (!local || t.root != self.root)).map(|t| t.root.clone()).collect();
+                let st = if local {
+                    RestoreState { files: self.buffers.paths(), active, root: Some(self.root.clone()), ai: self.ai.snapshot(), projects }
+                } else {
+                    RestoreState { projects, ..Default::default() }
+                };
+                let cwd = if local { self.root.clone() } else { dirs::home_dir().unwrap_or_default() };
                 let file = state::restore_file_for(std::process::id());
                 let started = state::write_restore(&file, &st).and_then(|()| {
                     let exe = std::env::current_exe()?;
-                    std::process::Command::new(exe).env(state::RESTORE_ENV, &file).current_dir(&self.root).spawn()
+                    std::process::Command::new(exe).env(state::RESTORE_ENV, &file).current_dir(&cwd).spawn()
                 });
                 match started {
                     Ok(_) => {
@@ -126,7 +133,7 @@ impl CopaneApp {
     /// Back up every unsaved buffer (after an internal error). Returns how many.
     pub fn save_recovery(&self) -> usize {
         let dirty: Vec<(PathBuf, String)> = self.buffers.list().iter().filter(|b| b.dirty()).map(|b| (b.path.clone(), b.text.text())).collect();
-        state::save_recovery(&state::recovery_dir(&self.root), &dirty)
+        state::save_recovery(&state::recovery_dir(&super::state_key(&self.fs, &self.root)), &dirty)
     }
 
     /// An internal error was caught: say so, with what was backed up.
@@ -139,7 +146,7 @@ impl CopaneApp {
     /// Put back what a crash saved in this project, as an undoable change.
     pub(super) fn restore_recovery(&mut self) {
         let mut restored = vec![];
-        for saved in state::take_recovery(&state::recovery_dir(&self.root)) {
+        for saved in state::take_recovery(&state::recovery_dir(&super::state_key(&self.fs, &self.root))) {
             if self.buffers.open(&saved.path).is_err() {
                 continue;
             }

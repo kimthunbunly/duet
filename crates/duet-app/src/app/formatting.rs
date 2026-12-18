@@ -31,6 +31,13 @@ impl CopaneApp {
         if self.fmt_job.is_some() {
             return false;
         }
+        // Formatters run on this machine; a server's files are saved as they are.
+        if !self.fs.is_local() {
+            if !quiet {
+                self.notify("Formatting files on a server isn't supported yet", NoticeKind::Info);
+            }
+            return false;
+        }
         let Some(b) = self.buffers.active().filter(|b| b.kind == BufKind::Text) else {
             if !quiet {
                 self.notify(format::NO_FILE_OPEN, NoticeKind::Warn);

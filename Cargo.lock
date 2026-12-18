@@ -991,6 +991,7 @@ dependencies = [
  "globset",
  "ignore",
  "json5",
+ "notify",
  "pulldown-cmark",
  "regex",
  "ropey",

@@ -114,17 +114,21 @@ pub struct GitState {
     pub panel: Panel,
     /// The git change peek (Alt+H).
     pub peek: Option<BufferId>,
+    /// No git for this project (its files are on a server).
+    pub off: bool,
 }
 
 impl GitState {
-    pub fn new(root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool) -> Self {
+    /// `on`: false for a project whose files aren't on this machine (git runs here).
+    pub fn new(root: &Path, ctx: &egui::Context, scan_depth: u8, submodules: bool, on: bool) -> Self {
         let (tx, rx) = channel();
-        let repo = GitRepo::discover(root);
+        let repo = if on { GitRepo::discover(root) } else { None };
         let mut g = Self {
             repos: repo.iter().cloned().collect(),
             main: repo.clone(),
             repo_info: HashMap::new(),
             root: root.to_path_buf(),
+            off: !on,
             scan: (scan_depth, submodules),
             last_scan: None,
             history_wanted: None,
@@ -159,6 +163,9 @@ impl GitState {
     /// Look for repositories in the project's folders (at most every 5 s), and for the project's
     /// own one while it has none.
     fn rescan(&mut self) {
+        if self.off {
+            return;
+        }
         let find_main = self.main.is_none();
         if (self.scan.0 == 0 && !find_main) || self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;

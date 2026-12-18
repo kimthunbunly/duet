@@ -1,7 +1,7 @@
 //! Duet's side of a connection to `duet-remote`, and the [`RemoteFs`] built on it.
 
-use super::proto::{self, Hello, Req, Request, Response, WireEntry, WireMeta, WireWalk};
-use crate::pfs::{Entry, Meta, ProjectFs, WalkResult};
+use super::proto::{self, Event, Hello, Req, Request, Response, WireEntry, WireMeta, WireWalk};
+use crate::pfs::{Entry, Meta, ProjectFs, WalkResult, Wake, Watch};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ use std::time::Duration;
 
 type Reply = Result<Value, proto::WireError>;
 
+/// Where a watch's changes go.
+type OnChange = Box<dyn Fn(Vec<PathBuf>) + Send>;
+
 /// How long one request may take before Duet gives up on it (a walk of a big tree included).
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -23,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Conn {
     writer: Mutex<Box<dyn Write + Send>>,
     pending: Arc<Mutex<HashMap<u64, Sender<Reply>>>>,
+    /// Watches by id: the helper's change events go to them.
+    watches: Arc<Mutex<HashMap<u64, OnChange>>>,
     next: AtomicU64,
     alive: Arc<AtomicBool>,
     /// The ssh process, stopped when the connection is dropped.
@@ -38,13 +43,23 @@ fn lost() -> io::Error {
 impl Conn {
     pub fn new(reader: impl Read + Send + 'static, writer: impl Write + Send + 'static) -> Self {
         let pending: Arc<Mutex<HashMap<u64, Sender<Reply>>>> = Arc::default();
+        let watches: Arc<Mutex<HashMap<u64, OnChange>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         {
             let pending = Arc::clone(&pending);
+            let watches = Arc::clone(&watches);
             let alive = Arc::clone(&alive);
             std::thread::spawn(move || {
                 for line in BufReader::new(reader).lines() {
                     let Ok(line) = line else { break };
+                    if line.starts_with("{\"event\"") {
+                        if let Ok(ev) = serde_json::from_str::<Event>(&line)
+                            && let Some(on) = watches.lock().unwrap().get(&ev.watch)
+                        {
+                            on(ev.paths);
+                        }
+                        continue;
+                    }
                     let Ok(resp) = serde_json::from_str::<Response>(&line) else { continue };
                     let reply = match resp.err {
                         Some(e) => Err(e),
@@ -62,6 +77,7 @@ impl Conn {
         Self {
             writer: Mutex::new(Box::new(writer)),
             pending,
+            watches,
             next: AtomicU64::new(1),
             alive,
             child: Mutex::new(None),
@@ -139,6 +155,15 @@ impl Conn {
         }
     }
 
+    /// Send a request without waiting for its answer (stopping a watch).
+    pub fn send(&self, req: Req) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        if let Ok(line) = serde_json::to_string(&Request { id, req }) {
+            let mut w = self.writer.lock().unwrap();
+            let _ = writeln!(w, "{line}").and_then(|_| w.flush());
+        }
+    }
+
     pub fn call_as<T: DeserializeOwned>(&self, req: Req) -> io::Result<T> {
         serde_json::from_value(self.call(req)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
@@ -156,8 +181,23 @@ impl Drop for Conn {
 /// A project folder on a server, read and written through `duet-remote`.
 pub struct RemoteFs {
     host: String,
-    conn: Conn,
+    conn: Arc<Conn>,
     hello: Hello,
+}
+
+/// Keeps a remote watch going; dropping it stops the watch on the server.
+struct RemoteWatch {
+    conn: Arc<Conn>,
+    id: u64,
+}
+
+impl Drop for RemoteWatch {
+    fn drop(&mut self) {
+        self.conn.watches.lock().unwrap().remove(&self.id);
+        if self.conn.is_alive() {
+            self.conn.send(Req::Unwatch { watch: self.id });
+        }
+    }
 }
 
 impl RemoteFs {
@@ -171,7 +211,7 @@ impl RemoteFs {
                 proto::PROTOCOL
             )));
         }
-        Ok(Self { host: host.into(), conn, hello })
+        Ok(Self { host: host.into(), conn: Arc::new(conn), hello })
     }
 
     pub fn hello(&self) -> &Hello {
@@ -242,6 +282,24 @@ impl ProjectFs for RemoteFs {
     fn home_dir(&self) -> Option<PathBuf> {
         self.hello.home.clone()
     }
+
+    fn watch(&self, root: &Path, wake: Wake) -> io::Result<Watch> {
+        let id: u64 = self.conn.call_as(Req::Watch { root: root.into() })?;
+        let pending: Arc<Mutex<std::collections::BTreeSet<PathBuf>>> = Arc::default();
+        let p = Arc::clone(&pending);
+        self.conn.watches.lock().unwrap().insert(
+            id,
+            Box::new(move |paths| {
+                p.lock().unwrap().extend(paths);
+                wake();
+            }),
+        );
+        Ok(Watch::new(pending, Box::new(RemoteWatch { conn: Arc::clone(&self.conn), id })))
+    }
+
+    fn connected(&self) -> bool {
+        self.conn.is_alive()
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +347,81 @@ mod tests {
         fs.remove_file(&b).unwrap();
         fs.remove_dir_all(&d.path().join("src")).unwrap();
         assert!(!fs.exists(&d.path().join("src")));
+    }
+
+    #[test]
+    fn a_watch_reports_changes_and_stops() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        let fs = connect();
+        let woke = Arc::new(AtomicBool::new(false));
+        let w2 = Arc::clone(&woke);
+        let watch = fs.watch(&root, Arc::new(move || w2.store(true, Ordering::SeqCst))).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(root.join("src/a.rs"), "x").unwrap();
+        std::fs::write(root.join("node_modules/x/i.js"), "x").unwrap();
+        // A folder made after the watch began, and a file in it.
+        std::fs::create_dir_all(root.join("src/new")).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        std::fs::write(root.join("src/new/b.rs"), "x").unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            seen.extend(watch.drain());
+            if seen.contains(&root.join("src/a.rs")) && seen.contains(&root.join("src/new/b.rs")) {
+                break;
+            }
+        }
+        assert!(woke.load(Ordering::SeqCst));
+        assert!(seen.contains(&root.join("src/a.rs")), "{seen:?}");
+        assert!(seen.contains(&root.join("src/new/b.rs")), "a new folder is watched: {seen:?}");
+        assert!(!seen.iter().any(|p| p.starts_with(root.join("node_modules"))), "node_modules is skipped: {seen:?}");
+        drop(watch);
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(root.join("src/c.rs"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(fs.conn().watches.lock().unwrap().is_empty());
+    }
+
+    /// The tree and the editor's buffers work on a server's folder as on a local one.
+    #[test]
+    fn tree_and_buffers_over_the_connection() {
+        use crate::buffers::BufferStore;
+        use crate::pfs::Fs;
+        use crate::tree::TreeModel;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\r\n").unwrap();
+        let fs: Fs = Arc::new(connect());
+
+        let mut tree = TreeModel::new(fs.clone(), &root, false);
+        let names: Vec<String> = tree.rows().iter().map(|r| r.entry.name.clone()).collect();
+        assert_eq!(names, vec!["src", ".gitignore"], "dist is ignored");
+        tree.expand(&root.join("src"));
+        assert!(tree.rows().iter().any(|r| r.entry.name == "main.rs"));
+
+        let mut bufs = BufferStore::new(fs.clone(), &root);
+        let id = bufs.open(&root.join("src/main.rs")).unwrap();
+        let b = bufs.by_id(id).unwrap();
+        assert_eq!(b.text.text(), "fn main() {}\n");
+        bufs.by_id_mut(id).unwrap().text.set_text("fn main() { todo!() }\n");
+        bufs.save(id, false).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("src/main.rs")).unwrap(), "fn main() { todo!() }\r\n", "line endings kept");
+
+        // Changed on the server: a clean buffer takes it.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("src/main.rs"), "fn main() { 1 }\r\n").unwrap();
+        assert_eq!(bufs.handle_disk_change(&root.join("src/main.rs")), crate::buffers::DiskChange::Reloaded);
+
+        let made = crate::fileops::create_file(fs.as_ref(), &root.join("src"), "lib.rs").unwrap();
+        assert!(made.is_file());
+        tree.on_fs_changes(std::slice::from_ref(&made));
+        assert!(tree.rows().iter().any(|r| r.entry.name == "lib.rs"));
     }
 
     #[test]

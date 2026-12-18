@@ -143,6 +143,8 @@ pub struct CopaneApp {
     root: PathBuf,
     /// Where the project's files are: this machine, or a server over SSH.
     fs: Fs,
+    /// The lost connection has been reported.
+    lost_said: bool,
     config: Config,
     keymap: Keymap,
     tree: TreeModel,
@@ -208,24 +210,35 @@ pub struct CopaneApp {
 
 impl CopaneApp {
     pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, restored: Option<duet_core::state::RestoreState>) -> Self {
+        Self::with_fs(ctx, duet_core::pfs::local(), root, open, restored)
+    }
+
+    /// A project in a folder on a server, over a connection made by Open Remote.
+    pub fn new_remote(ctx: &egui::Context, fs: Fs, root: PathBuf) -> Self {
+        Self::with_fs(ctx, fs, root, None, None)
+    }
+
+    fn with_fs(ctx: &egui::Context, fs: Fs, root: PathBuf, open: Option<PathBuf>, restored: Option<duet_core::state::RestoreState>) -> Self {
         crate::style::install(ctx);
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let wrap = config.editor.word_wrap;
-        let fs = duet_core::pfs::local();
+        // Git, language servers and formatters run on this machine: not for a server's files
+        // yet (they come to the server in later steps).
+        let local = fs.is_local();
         let tree = TreeModel::new(fs.clone(), &root, config.tree.show_ignored);
         let ai = AiPane::new(fs.clone(), root.clone(), config.ai.clone(), ctx.clone());
         let mut app = Self {
             ai,
-            rv: review::ReviewState::new(fs.clone(), &root),
+            rv: review::ReviewState::new(fs.clone(), &root, &state_key(&fs, &root)),
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
             nav: duet_core::nav::NavHistory::new(),
             fmt_job: None,
             ctx: ctx.clone(),
-            git: git::GitState::new(&root, ctx, config.git.scan_depth, config.git.detect_submodules),
+            git: git::GitState::new(&root, ctx, config.git.scan_depth, config.git.detect_submodules, local),
             recent_cmds: vec![],
-            lsp: lsp::LspState::new(&root, &config, ctx),
+            lsp: lsp::LspState::new(&root, &config, ctx, local),
             caret_rect: None,
             recent_page: None,
             layout: duet_core::state::load_layout(),
@@ -245,6 +258,7 @@ impl CopaneApp {
             pending_question: None,
             buffers: BufferStore::new(fs.clone(), &root),
             fs,
+            lost_said: false,
             tree,
             ai_visible: !config.ai.start_hidden,
             config,
@@ -256,12 +270,22 @@ impl CopaneApp {
             notice: None,
             pending_chord: None,
             files: FileList::default(),
-            watcher: FileWatcher::start(&root, ctx.clone()).ok(),
+            watcher: None,
             allow_close: false,
             title: String::new(),
             root,
         };
-        duet_core::state::record_recent(&app.root);
+        app.watcher = match FileWatcher::start(&app.fs, &app.root, ctx.clone()) {
+            Ok(w) => Some(w),
+            Err(e) if !local => {
+                app.notify(format!("Changes on the server won't show by themselves: {e}"), NoticeKind::Warn);
+                None
+            }
+            Err(_) => None,
+        };
+        if local {
+            duet_core::state::record_recent(&app.root);
+        }
         if let Some(w) = warning {
             app.notify(w, NoticeKind::Warn);
         } else if !unknown.is_empty() {
@@ -445,6 +469,7 @@ impl CopaneApp {
                 self.open_file(&p);
             }
             "file.openRecent" => self.open_recent_page(false),
+            "file.revealInOS" if !self.fs.is_local() => self.notify("These files are on the server, not on this Mac", NoticeKind::Info),
             "file.revealInOS" => {
                 let target = if self.focus == Focus::Tree { self.tree.selected.clone() } else { self.buffers.active().map(|b| b.path.clone()) };
                 if let Some(p) = target {
@@ -703,16 +728,16 @@ impl CopaneApp {
         self.fs = duet_core::pfs::local();
         self.tree = TreeModel::new(self.fs.clone(), &root, self.config.tree.show_ignored);
         self.buffers = BufferStore::new(self.fs.clone(), &root);
-        self.watcher = FileWatcher::start(&root, ctx.clone()).ok();
+        self.watcher = FileWatcher::start(&self.fs, &root, ctx.clone()).ok();
         self.forget_file_list();
         self.ai.shutdown();
         self.ai = AiPane::new(self.fs.clone(), root.clone(), self.config.ai.clone(), ctx.clone());
         let old = self.root.clone();
         self.rv.save_now(&old);
-        self.rv = review::ReviewState::new(self.fs.clone(), &root);
-        self.git = git::GitState::new(&root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
+        self.rv = review::ReviewState::new(self.fs.clone(), &root, &root);
+        self.git = git::GitState::new(&root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules, true);
         self.lsp.mgr.shutdown();
-        self.lsp = lsp::LspState::new(&root, &self.config, ctx);
+        self.lsp = lsp::LspState::new(&root, &self.config, ctx, true);
         self.root = root;
         duet_core::state::record_recent(&self.root);
         self.focus = if self.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };
@@ -785,7 +810,11 @@ impl CopaneApp {
             let row = sel.as_ref().and_then(|p| self.tree.rows().iter().find(|r| &r.entry.path == p).cloned());
             // Shift+Alt+R, as in VS Code's explorer: show the selected row in the file manager.
             if *key == Key::R && modifiers.alt && modifiers.shift && !modifiers.command {
-                reveal_in_os(row.as_ref().map_or(&self.root, |r| &r.entry.path));
+                if self.fs.is_local() {
+                    reveal_in_os(row.as_ref().map_or(&self.root, |r| &r.entry.path));
+                } else {
+                    self.notify("These files are on the server, not on this Mac", NoticeKind::Info);
+                }
                 continue;
             }
             // Cmd+Backspace deletes on a Mac (its Delete key is Backspace), as in Finder.
@@ -866,6 +895,14 @@ impl CopaneApp {
     }
 
     fn handle_fs_changes(&mut self) {
+        if !self.lost_said && !self.fs.connected() {
+            self.lost_said = true;
+            let host = self.fs.host().unwrap_or("the server").to_string();
+            self.notify(
+                format!("Lost the connection to {host}: files can't be read or saved. Unsaved tabs stay open; close the project and open it again with Open Remote."),
+                NoticeKind::Error,
+            );
+        }
         let Some(w) = &self.watcher else { return };
         let paths = w.drain();
         if paths.is_empty() {
@@ -1568,6 +1605,23 @@ fn line_comment_for(ext: &str) -> &'static str {
     }
 }
 
+/// What a project's saved state (review, unsaved-work backups) is filed under: the folder, or
+/// for a server's folder `ssh://host/path`, so it can't mix with a local folder of that name.
+pub fn state_key(fs: &Fs, root: &Path) -> PathBuf {
+    match fs.host() {
+        Some(h) => PathBuf::from(format!("ssh://{h}{}", root.display())),
+        None => root.to_path_buf(),
+    }
+}
+
+/// A project folder for people: `~/src/app`, or `host:/srv/app` on a server.
+pub fn project_label(fs: &Fs, root: &Path) -> String {
+    match fs.host() {
+        Some(h) => format!("{h}:{}", root.display()),
+        None => crate::short_root(root),
+    }
+}
+
 fn reveal_in_os(path: &Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
@@ -1629,8 +1683,8 @@ impl eframe::App for CopaneApp {
             self.notice = None;
         }
         let title = match self.buffers.active() {
-            Some(b) => format!("{}{} — {} — Duet", if b.maybe_dirty() && b.dirty() { "● " } else { "" }, b.name, crate::short_root(&self.root)),
-            None => format!("{} — Duet", crate::short_root(&self.root)),
+            Some(b) => format!("{}{} — {} — Duet", if b.maybe_dirty() && b.dirty() { "● " } else { "" }, b.name, project_label(&self.fs, &self.root)),
+            None => format!("{} — Duet", project_label(&self.fs, &self.root)),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

@@ -218,6 +218,9 @@ impl CopaneApp {
     /// Ctrl+Alt+F: the SEARCH tab with the keyboard in its query, seeded with the selection or
     /// the word under the cursor (from the editor); everything in it selected.
     pub(super) fn open_search(&mut self, replace: bool) {
+        if !self.fs.is_local() {
+            return self.notify("Search in a server's project isn't supported yet: Go to file (⌘P) works", NoticeKind::Info);
+        }
         let seed = if self.focus == Focus::Editor || self.focus == Focus::Find {
             self.buffers.active().and_then(|b| {
                 let t = &b.text;

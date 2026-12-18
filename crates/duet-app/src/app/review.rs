@@ -71,8 +71,9 @@ struct FileView {
 }
 
 impl ReviewState {
-    pub fn new(fs: duet_core::pfs::Fs, root: &Path) -> Self {
-        let state_path = review_state_path(root);
+    /// `key`: what the saved review is filed under (see `state_key`).
+    pub fn new(fs: duet_core::pfs::Fs, root: &Path, key: &Path) -> Self {
+        let state_path = review_state_path(key);
         let mut review = AiReview::default();
         review.load(&state_path);
         Self {

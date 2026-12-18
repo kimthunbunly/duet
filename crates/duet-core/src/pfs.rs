@@ -10,9 +10,10 @@
 //! Duet's own state (config, sessions, review snapshots, updates) is always local and keeps using
 //! `std::fs` directly.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// A shared handle to a project's filesystem.
@@ -90,6 +91,16 @@ pub trait ProjectFs: Send + Sync {
     /// The user's home folder on that machine.
     fn home_dir(&self) -> Option<PathBuf>;
 
+    /// Watch `root` and everything under it (not `.git` or `node_modules`). Changed paths
+    /// collect in the returned [`Watch`]; `wake` is called when there are some. Watching stops
+    /// when the `Watch` is dropped.
+    fn watch(&self, root: &Path, wake: Wake) -> io::Result<Watch>;
+
+    /// False once the connection to a remote machine is lost.
+    fn connected(&self) -> bool {
+        true
+    }
+
     // Conveniences on top of the above.
 
     fn exists(&self, path: &Path) -> bool {
@@ -112,6 +123,32 @@ pub trait ProjectFs: Send + Sync {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         String::from_utf8(self.read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+}
+
+/// Called from a watcher's thread when changes are waiting.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Paths changed under a watched folder, taken by the UI with [`Watch::drain`].
+pub struct Watch {
+    pending: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// What keeps the watching going (a watcher, or a remote watch's handle).
+    _guard: Box<dyn Send>,
+}
+
+impl Watch {
+    pub fn new(pending: Arc<Mutex<BTreeSet<PathBuf>>>, guard: Box<dyn Send>) -> Self {
+        Self { pending, _guard: guard }
+    }
+
+    /// Paths changed since the last call.
+    pub fn drain(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.pending.lock().unwrap()).into_iter().collect()
+    }
+}
+
+/// Changes in these folders are tools' churn, not the project's.
+pub fn is_churn(path: &Path) -> bool {
+    path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "node_modules")))
 }
 
 /// The machine Duet runs on.
@@ -186,6 +223,32 @@ impl ProjectFs for LocalFs {
 
     fn home_dir(&self) -> Option<PathBuf> {
         dirs::home_dir()
+    }
+
+    fn watch(&self, root: &Path, wake: Wake) -> io::Result<Watch> {
+        use notify::{RecursiveMode, Watcher};
+        let pending: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
+        let p = Arc::clone(&pending);
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if matches!(ev.kind, notify::EventKind::Access(_)) {
+                return;
+            }
+            let mut any = false;
+            {
+                let mut set = p.lock().unwrap();
+                for path in ev.paths.into_iter().filter(|p| !is_churn(p)) {
+                    set.insert(path);
+                    any = true;
+                }
+            }
+            if any {
+                wake();
+            }
+        })
+        .map_err(io::Error::other)?;
+        watcher.watch(root, RecursiveMode::Recursive).map_err(io::Error::other)?;
+        Ok(Watch::new(pending, Box::new(watcher)))
     }
 }
 

@@ -87,8 +87,6 @@ impl Browse {
 
 pub struct RemoteDialog {
     hosts: Vec<SshHost>,
-    /// A message under the folder list (set by the window).
-    note: Option<String>,
     query: String,
     sel: usize,
     stage: Stage,
@@ -96,11 +94,7 @@ pub struct RemoteDialog {
 
 impl RemoteDialog {
     pub fn new() -> Self {
-        Self { hosts: remote::user_hosts(), note: None, query: String::new(), sel: 0, stage: Stage::Hosts }
-    }
-
-    pub fn note(&mut self, text: String) {
-        self.note = Some(text);
+        Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts }
     }
 
     /// Hosts matching the filter.
@@ -413,10 +407,6 @@ impl RemoteDialog {
         if let Some(name) = into {
             go = Some(b.dir.join(name));
         }
-        if let Some(n) = &self.note {
-            ui.add_space(6.0);
-            ui.label(RichText::new(n).color(c(col::WARN)));
-        }
         ui.add_space(8.0);
         let mut open = open_here;
         ui.horizontal(|ui| {
@@ -498,7 +488,7 @@ mod tests {
     #[test]
     fn a_passphrase_is_typed_into_the_question_and_sent() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], note: None, query: String::new(), sel: 0, stage: Stage::Hosts };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts };
         let (tx, rx) = channel();
         let (reply_tx, reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();
@@ -522,7 +512,7 @@ mod tests {
     #[test]
     fn a_field_behind_that_grabs_focus_gets_none_of_the_typing() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], note: None, query: String::new(), sel: 0, stage: Stage::Hosts };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts };
         let (tx, rx) = channel();
         let (reply_tx, _reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();

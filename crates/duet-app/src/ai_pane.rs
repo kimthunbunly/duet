@@ -176,7 +176,7 @@ impl AiPane {
     pub fn new(fs: duet_core::pfs::Fs, root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
-        let repo = duet_core::git::GitRepo::discover(&root);
+        let repo = if fs.is_local() { duet_core::git::GitRepo::discover(&root) } else { None };
         Self { sessions: vec![], active: 0, next_id: 1, fs, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 
@@ -251,6 +251,9 @@ impl AiPane {
     }
 
     fn spawn(&self, kind: &Kind, cwd: &Path, size: (u16, u16), cell: &Cell) -> Result<Terminal, String> {
+        if let Some(host) = self.fs.host() {
+            return Err(format!("Terminals for projects on {host} will run on the server: not yet"));
+        }
         let (program, args, mut env) = match kind {
             Kind::Agent { command, args, claude_session } => {
                 let exe = duet_term::which(command, cwd).ok_or_else(|| format!("\"{command}\" not found in PATH"))?;
@@ -646,6 +649,15 @@ impl AiPane {
     /// Enter reaches it: the turn's snapshot must come before the AI can touch any file.
     pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, events: &[Event], on_submit: &mut dyn FnMut(String)) -> PaneOutput {
         let mut out = PaneOutput::default();
+        if let Some(host) = self.fs.host() {
+            // Agents and terminals would run here, on this Mac: on a server they come next.
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(rect, 0.0, c(col::AI_BG));
+            let msg = format!("The AI and terminals for projects on {host} will run on the server.\nThat's the next step of remote support: for now, edit files here.");
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), c(col::DIM));
+            ui.allocate_rect(rect, Sense::hover());
+            return out;
+        }
         let cell = self.cell();
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         let menu_was_open = self.menu_open;

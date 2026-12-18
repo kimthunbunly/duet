@@ -88,12 +88,16 @@ pub struct LspState {
     pub crumbs: Option<(PathBuf, u64, Vec<SymbolEntry>)>,
     /// Asked (or waiting to ask) for the breadcrumbs' symbols: path, version, since, sent.
     crumbs_wanted: Option<(PathBuf, u64, Instant, bool)>,
+    /// No language servers for this project (its files are on a server).
+    pub off: bool,
 }
 
 impl LspState {
-    pub fn new(root: &Path, config: &duet_core::config::Config, ctx: &egui::Context) -> Self {
+    /// `on`: false for a project whose files aren't on this machine (servers run here).
+    pub fn new(root: &Path, config: &duet_core::config::Config, ctx: &egui::Context, on: bool) -> Self {
         let ctx = ctx.clone();
         Self {
+            off: !on,
             mgr: LspManager::new(root, config.lsp.clone(), move || ctx.request_repaint()),
             synced: HashMap::new(),
             pending: HashMap::new(),
@@ -234,6 +238,9 @@ impl CopaneApp {
 
     /// Send open / changed / closed buffers to the servers.
     pub(super) fn lsp_sync(&mut self) {
+        if self.lsp.off {
+            return;
+        }
         let l = &mut self.lsp;
         for b in self.buffers.list().iter().filter(|b| b.kind == duet_core::buffers::BufKind::Text) {
             match l.synced.get(&b.id) {

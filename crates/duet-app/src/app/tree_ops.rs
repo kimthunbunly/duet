@@ -323,6 +323,7 @@ impl CopaneApp {
             MenuAction::NewFolder(row) => self.tree_new(row, true),
             MenuAction::Rename(p) => self.tree_rename(p),
             MenuAction::Delete(p) => self.tree_delete(p),
+            MenuAction::Reveal(_) if !self.fs.is_local() => self.notify("These files are on the server, not on this Mac", NoticeKind::Info),
             MenuAction::Reveal(p) => super::reveal_in_os(&p),
             MenuAction::Copy(text) => {
                 ctx.copy_text(text.clone());

@@ -44,4 +44,19 @@ fn passphrase_and_host_key_through_askpass() {
     println!("reconnected in {:?}", t.elapsed());
     assert!(asked.lock().unwrap().is_empty(), "nothing asked the second time: {:?}", asked.lock().unwrap());
     assert!(fs.is_dir(&home.join("project")));
+
+    // Watching on the server (inotify): a file written there shows up here.
+    let w = fs.watch(&home.join("project"), std::sync::Arc::new(|| {})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fs.write(&home.join("project/src/new.rs"), b"// new\n").unwrap();
+    let mut seen = vec![];
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        seen.extend(w.drain());
+        if seen.contains(&home.join("project/src/new.rs")) {
+            break;
+        }
+    }
+    println!("watch saw {seen:?}");
+    assert!(seen.contains(&home.join("project/src/new.rs")));
 }
