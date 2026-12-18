@@ -37,7 +37,7 @@ fn connect_copies_the_helper_once_and_serves_files() {
     }
 
     let steps = Mutex::new(vec![]);
-    let fs = connect("box", &|s| steps.lock().unwrap().push(s)).unwrap();
+    let fs = connect("box", &|s| steps.lock().unwrap().push(s), None).unwrap();
     assert_eq!(*steps.lock().unwrap(), vec![Step::Connecting, Step::Uploading, Step::Starting]);
     assert_eq!(fs.host(), Some("box"));
     assert_eq!(fs.home_dir().as_deref(), Some(home.as_path()));
@@ -55,16 +55,16 @@ fn connect_copies_the_helper_once_and_serves_files() {
 
     // Second time: already there, not copied again.
     steps.lock().unwrap().clear();
-    let _fs = connect("box", &|s| steps.lock().unwrap().push(s)).unwrap();
+    let _fs = connect("box", &|s| steps.lock().unwrap().push(s), None).unwrap();
     assert_eq!(*steps.lock().unwrap(), vec![Step::Connecting, Step::Starting]);
 
     // Another kind of server is refused before anything is copied.
     script(&bin.join("uname"), "#!/bin/sh\necho Darwin arm64\n");
-    assert_eq!(connect("box", &|_| {}).err(), Some(ConnectError::Unsupported("Darwin arm64".into())));
+    assert_eq!(connect("box", &|_| {}, None).err(), Some(ConnectError::Unsupported("Darwin arm64".into())));
 
     // ssh's own failure comes back as its last line.
     script(&bin.join("ssh"), "#!/bin/sh\necho 'banner' >&2\necho 'me@box: Permission denied (publickey).' >&2\nexit 255\n");
-    let e = connect("box", &|_| {}).err().unwrap();
+    let e = connect("box", &|_| {}, None).err().unwrap();
     assert_eq!(e, ConnectError::Ssh("me@box: Permission denied (publickey).".into()));
-    assert!(e.to_string().contains("ssh-add"));
+    assert!(e.to_string().contains("IdentityFile"));
 }

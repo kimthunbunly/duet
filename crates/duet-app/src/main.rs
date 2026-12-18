@@ -185,6 +185,10 @@ impl eframe::App for Shell {
 }
 
 fn main() -> eframe::Result {
+    // Started by ssh to ask the user something (a passphrase): ask the window, then exit.
+    if let Some(code) = duet_core::remote::askpass::run_if_asked() {
+        std::process::exit(code);
+    }
     let args = match resolve_args() {
         Ok(v) => v,
         Err(e) => {

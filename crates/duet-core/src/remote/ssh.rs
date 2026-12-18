@@ -53,11 +53,13 @@ impl fmt::Display for ConnectError {
         match self {
             ConnectError::Ssh(msg) => {
                 write!(f, "{msg}")?;
-                if msg.contains("Permission denied") || msg.contains("passphrase") || msg.contains("Host key verification failed") {
+                if msg.contains("Permission denied") {
                     write!(
                         f,
-                        "\n\nDuet signs in with your SSH keys and agent, without prompts. Run `ssh <host>` once in a terminal to accept the host key, and add your key to the agent (`ssh-add`)."
+                        "\n\nThe server refused every key ssh offered. Check the host's User and IdentityFile in ~/.ssh/config: `ssh -v <host>` in a terminal shows which keys are tried."
                     )?;
+                } else if msg.contains("Host key verification failed") {
+                    write!(f, "\n\nThe server's host key wasn't accepted. If it changed on purpose, remove the old one with `ssh-keygen -R <host>`.")?;
                 }
                 Ok(())
             }
@@ -73,45 +75,93 @@ impl fmt::Display for ConnectError {
 
 /// Where the shared connections' sockets live. Kept short: a socket path is limited to about
 /// 100 characters.
-fn control_dir() -> PathBuf {
-    crate::state::state_dir().join("ssh")
-}
-
-/// The options every ssh Duet runs gets.
-pub fn base_args() -> Vec<String> {
-    let dir = control_dir();
-    let _ = std::fs::create_dir_all(&dir);
+pub fn control_dir() -> PathBuf {
+    let dir = crate::state::state_dir().join("ssh");
+    // ssh's %C is 40 characters, and askpass sockets are about as long.
+    if dir.as_os_str().len() + 48 <= 100 {
+        return dir;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        // SAFETY: getuid has no preconditions and can't fail.
+        let uid = unsafe { libc_getuid() };
+        PathBuf::from(format!("/tmp/duet-{uid}"))
     }
-    [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=4",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        "ControlPersist=600",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .chain(["-o".into(), format!("ControlPath={}/%C", dir.display())])
-    .collect()
+    #[cfg(not(unix))]
+    dir
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}
+
+/// Environment variable naming an ssh config file to use instead of `~/.ssh/config` (tests).
+pub const CONFIG_ENV: &str = "DUET_SSH_CONFIG";
+
+/// The options every ssh Duet runs gets: no prompts (`BatchMode`), unless `interactive`, when
+/// ssh may ask through [`super::askpass`].
+pub fn ssh_args(interactive: bool) -> Vec<String> {
+    let dir = private_dir();
+    let mut args: Vec<String> = vec![];
+    if let Some(cfg) = std::env::var_os(CONFIG_ENV) {
+        args.push("-F".into());
+        args.push(cfg.to_string_lossy().into_owned());
+    }
+    args.push("-o".into());
+    args.push(if interactive { "BatchMode=no" } else { "BatchMode=yes" }.into());
+    for a in ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"] {
+        args.push(a.into());
+    }
+    // One shared connection per host, in a folder only this user can reach; without one, each
+    // ssh signs in on its own.
+    match dir {
+        Ok(dir) => {
+            for a in ["-o", "ControlMaster=auto", "-o", "ControlPersist=600", "-o"] {
+                args.push(a.into());
+            }
+            args.push(format!("ControlPath={}/%C", dir.display()));
+        }
+        Err(_) => args.extend(["-o".into(), "ControlMaster=no".into()]),
+    }
+    args
+}
+
+/// [`control_dir`], created, and refused unless it is a real folder owned by this user that
+/// nobody else can reach (it may be in the shared /tmp).
+pub fn private_dir() -> std::io::Result<PathBuf> {
+    let dir = control_dir();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = std::fs::symlink_metadata(&dir)?;
+        // SAFETY: getuid has no preconditions and can't fail.
+        if !m.is_dir() || m.uid() != unsafe { libc_getuid() } {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} isn't a folder of yours", dir.display())));
+        }
+        if m.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(dir)
+}
+
+pub fn base_args() -> Vec<String> {
+    ssh_args(false)
 }
 
 /// `ssh <host> sh -c '<script>'`: the script runs under sh whatever the login shell is. It must
 /// not contain single quotes.
 pub fn ssh_sh(host: &str, script: &str) -> Command {
+    ssh_sh_with(host, script, false)
+}
+
+fn ssh_sh_with(host: &str, script: &str, interactive: bool) -> Command {
     debug_assert!(!script.contains('\''));
     let mut cmd = Command::new("ssh");
-    cmd.args(base_args()).arg("-T").arg("--").arg(host).arg(format!("sh -c '{script}'"));
+    cmd.args(ssh_args(interactive)).arg("-T").arg("--").arg(host).arg(format!("sh -c '{script}'"));
     cmd
 }
 
@@ -147,9 +197,18 @@ fn ssh_error(stderr: &[u8], fallback: &str) -> ConnectError {
     ConnectError::Ssh(line.to_string())
 }
 
+/// How ssh's questions reach the user: `exe` is run by ssh as its askpass program (Duet itself,
+/// which hands the question to `ask`; see [`super::askpass`]).
+pub struct Prompter<'a> {
+    pub exe: PathBuf,
+    pub ask: super::askpass::Asker<'a>,
+}
+
 /// Connect to `host` (an alias from ~/.ssh/config, or `[user@]host`), making sure the helper is
-/// on the server, and greet it. Slow (seconds): call it from a worker thread.
-pub fn connect(host: &str, progress: &dyn Fn(Step)) -> Result<RemoteFs, ConnectError> {
+/// on the server, and greet it. Slow (seconds): call it from a worker thread. With a
+/// `prompter`, the first ssh may ask for a passphrase, a password or a host key confirmation;
+/// without one it signs in with keys and the agent only.
+pub fn connect(host: &str, progress: &dyn Fn(Step), prompter: Option<&Prompter>) -> Result<RemoteFs, ConnectError> {
     if host.starts_with('-') || host.contains(char::is_whitespace) || host.is_empty() {
         return Err(ConnectError::Ssh(format!("\"{host}\" isn't a host name")));
     }
@@ -160,7 +219,7 @@ pub fn connect(host: &str, progress: &dyn Fn(Step)) -> Result<RemoteFs, ConnectE
 
     progress(Step::Connecting);
     let probe = format!("uname -sm; if [ -x {bin} ]; then echo have; else echo missing; fi");
-    let out = ssh_sh(host, &probe).stdin(Stdio::null()).output().map_err(|e| ConnectError::Ssh(format!("Can't run ssh: {e}")))?;
+    let out = probe_output(host, &probe, prompter)?;
     if !out.status.success() {
         return Err(ssh_error(&out.stderr, "ssh failed"));
     }
@@ -211,6 +270,25 @@ pub fn connect(host: &str, progress: &dyn Fn(Step)) -> Result<RemoteFs, ConnectE
     })
 }
 
+/// The first ssh of a connection: it signs in (asking through the prompter when there is one)
+/// and leaves the shared connection open for the others.
+fn probe_output(host: &str, probe: &str, prompter: Option<&Prompter>) -> Result<std::process::Output, ConnectError> {
+    let fail = |e: std::io::Error| ConnectError::Ssh(format!("Can't run ssh: {e}"));
+    let Some(p) = prompter else {
+        return ssh_sh(host, probe).stdin(Stdio::null()).output().map_err(fail);
+    };
+    let server = super::askpass::AskServer::new().map_err(|e| ConnectError::Ssh(format!("Can't ask for a passphrase: {e}")))?;
+    let mut cmd = ssh_sh_with(host, probe, true);
+    cmd.stdin(Stdio::null()).envs(server.env(&p.exe));
+    std::thread::scope(|s| {
+        s.spawn(|| server.serve(p.ask));
+        let out = cmd.output();
+        server.stop();
+        out
+    })
+    .map_err(fail)
+}
+
 /// A folder path typed by the user, against the server's home ("~/x" and relative paths).
 pub fn resolve_remote_path(typed: &str, home: Option<&Path>) -> PathBuf {
     let typed = typed.trim();
@@ -235,8 +313,8 @@ mod tests {
 
     #[test]
     fn bad_host_names_are_refused_before_ssh() {
-        assert!(matches!(connect("-oProxyCommand=x", &|_| {}), Err(ConnectError::Ssh(_))));
-        assert!(matches!(connect("a b", &|_| {}), Err(ConnectError::Ssh(_))));
+        assert!(matches!(connect("-oProxyCommand=x", &|_| {}, None), Err(ConnectError::Ssh(_))));
+        assert!(matches!(connect("a b", &|_| {}, None), Err(ConnectError::Ssh(_))));
     }
 
     #[test]
@@ -251,6 +329,6 @@ mod tests {
     #[test]
     fn auth_errors_say_what_to_do() {
         let e = ssh_error(b"Warning: banner\nme@box: Permission denied (publickey).\n", "x");
-        assert!(e.to_string().contains("ssh-add"));
+        assert!(e.to_string().contains("IdentityFile"));
     }
 }

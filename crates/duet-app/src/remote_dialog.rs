@@ -7,12 +7,14 @@
 
 use crate::style::{self, c};
 use duet_core::pfs::{Fs, ProjectFs};
-use duet_core::remote::{self, ConnectError, RemoteFs, SshHost, Step};
+use duet_core::remote::askpass::Question;
+use duet_core::remote::{self, ConnectError, Prompter, RemoteFs, SshHost, Step};
 use duet_core::theme::ui as col;
 use egui::{Align2, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 pub enum RemoteAction {
     /// Open this folder on this server as a project.
@@ -22,6 +24,8 @@ pub enum RemoteAction {
 
 enum ConnMsg {
     Step(Step),
+    /// ssh asks something: answer on the sender (`None`: cancel).
+    Ask(Question, Sender<Option<String>>),
     Done(Box<Result<RemoteFs, ConnectError>>),
 }
 
@@ -33,9 +37,16 @@ struct Listing {
 
 enum Stage {
     Hosts,
-    Connecting { host: String, step: Step, rx: Receiver<ConnMsg> },
+    Connecting { host: String, step: Step, rx: Receiver<ConnMsg>, ask: Option<Ask> },
     Failed { host: String, msg: String },
     Browse(Browse),
+}
+
+/// A question from ssh on screen, with what's typed so far.
+struct Ask {
+    q: Question,
+    typed: String,
+    reply: Sender<Option<String>>,
 }
 
 struct Browse {
@@ -104,14 +115,27 @@ impl RemoteDialog {
         std::thread::spawn(move || {
             let step_tx = tx.clone();
             let c3 = ctx2.clone();
-            let r = remote::connect(&h, &move |s| {
-                let _ = step_tx.send(ConnMsg::Step(s));
-                c3.request_repaint();
-            });
+            let (ask_tx, c4) = (std::sync::Mutex::new(tx.clone()), ctx2.clone());
+            let ask = move |q: Question| -> Option<String> {
+                let (rtx, rrx) = channel();
+                ask_tx.lock().unwrap().send(ConnMsg::Ask(q, rtx)).ok()?;
+                c4.request_repaint();
+                // ssh gives up on its own after a while; so does the question.
+                rrx.recv_timeout(Duration::from_secs(300)).ok().flatten()
+            };
+            let prompter = std::env::current_exe().ok().map(|exe| Prompter { exe, ask: &ask });
+            let r = remote::connect(
+                &h,
+                &move |s| {
+                    let _ = step_tx.send(ConnMsg::Step(s));
+                    c3.request_repaint();
+                },
+                prompter.as_ref(),
+            );
             let _ = tx.send(ConnMsg::Done(Box::new(r)));
             ctx2.request_repaint();
         });
-        self.stage = Stage::Connecting { host, step: Step::Connecting, rx };
+        self.stage = Stage::Connecting { host, step: Step::Connecting, rx, ask: None };
     }
 
     fn start_browse(&mut self, host: String, fs: RemoteFs, ctx: &egui::Context) {
@@ -128,10 +152,11 @@ impl RemoteDialog {
         let mut next: Option<Stage> = None;
         let mut browse_with: Option<(String, RemoteFs)> = None;
         match &mut self.stage {
-            Stage::Connecting { host, step, rx } => {
+            Stage::Connecting { host, step, rx, ask } => {
                 while let Ok(m) = rx.try_recv() {
                     match m {
                         ConnMsg::Step(s) => *step = s,
+                        ConnMsg::Ask(q, reply) => *ask = Some(Ask { q, typed: String::new(), reply }),
                         ConnMsg::Done(r) => match *r {
                             Ok(fs) => browse_with = Some((host.clone(), fs)),
                             Err(e) => next = Some(Stage::Failed { host: host.clone(), msg: e.to_string() }),
@@ -236,7 +261,40 @@ impl RemoteDialog {
     }
 
     fn connecting_ui(&mut self, ui: &mut egui::Ui, esc: bool, enter: bool) -> Option<RemoteAction> {
-        match &self.stage {
+        match &mut self.stage {
+            Stage::Connecting { host, step, ask: Some(a), .. } => {
+                let _ = step;
+                Self::title(ui, host, "ssh asks");
+                ui.label(RichText::new(&a.q.text).color(c(col::TEXT)));
+                ui.add_space(6.0);
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut a.typed)
+                        .password(a.q.secret)
+                        .hint_text(if a.q.secret { "" } else { "yes" })
+                        .font(FontId::proportional(14.0))
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY),
+                );
+                field.request_focus();
+                ui.add_space(8.0);
+                let (mut ok, mut cancel) = (enter, esc);
+                ui.horizontal(|ui| {
+                    ok |= style::primary_button(ui, "OK", 120.0).clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                    ui.label(RichText::new("Sent to ssh only; Duet doesn't keep it.").size(11.5).color(c(col::DIM)));
+                });
+                if ok {
+                    let a = self.take_ask();
+                    if let Some(a) = a {
+                        let _ = a.reply.send(Some(a.typed));
+                    }
+                } else if cancel {
+                    // ssh carries on (another key, or it gives up and says why).
+                    if let Some(a) = self.take_ask() {
+                        let _ = a.reply.send(None);
+                    }
+                }
+            }
             Stage::Connecting { host, step, .. } => {
                 Self::title(ui, host, "");
                 ui.horizontal(|ui| {
@@ -251,7 +309,7 @@ impl RemoteDialog {
             Stage::Failed { host, msg } => {
                 let host = host.clone();
                 Self::title(ui, &host, "couldn't connect");
-                ui.label(RichText::new(msg).color(c(col::ERROR)));
+                ui.label(RichText::new(msg.as_str()).color(c(col::ERROR)));
                 ui.add_space(8.0);
                 let mut retry = enter;
                 ui.horizontal(|ui| {
@@ -269,6 +327,14 @@ impl RemoteDialog {
             _ => {}
         }
         None
+    }
+
+    /// The question on screen, answered: back to the spinner.
+    fn take_ask(&mut self) -> Option<Ask> {
+        match &mut self.stage {
+            Stage::Connecting { ask, .. } => ask.take(),
+            _ => None,
+        }
     }
 
     fn browse_ui(&mut self, ui: &mut egui::Ui, esc: bool, up: bool, down: bool, enter: bool, open_here: bool) -> Option<RemoteAction> {
