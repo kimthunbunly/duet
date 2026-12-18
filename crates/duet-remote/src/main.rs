@@ -11,7 +11,7 @@ fn main() {
     match arg.as_deref() {
         Some("--stdio") => {
             let stdin = BufReader::new(std::io::stdin());
-            duet_core::remote::server::serve(stdin, std::io::stdout(), VERSION);
+            duet_core::remote::server::serve_with(stdin, std::io::stdout(), VERSION, Some(duet_lsp::remote::helper_ext()));
         }
         Some("--version") | Some("-V") => println!("duet-remote {VERSION} (protocol {})", duet_core::remote::proto::PROTOCOL),
         _ => {

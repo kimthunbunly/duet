@@ -313,6 +313,10 @@ impl ProjectFs for RemoteFs {
         self.conn.call_as(Req::ChooseFormatters { path: path.into(), root: root.into(), setting, lsp }).unwrap_or_default()
     }
 
+    fn ext(&self, name: &str, args: serde_json::Value) -> io::Result<serde_json::Value> {
+        self.conn.call(Req::Ext { name: name.into(), args })
+    }
+
     fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, _cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String> {
         self.conn.call_as(Req::Search { root: root.into(), opts: opts.clone() }).map_err(|e| e.to_string())
     }

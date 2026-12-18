@@ -9,8 +9,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// A language server command for one or more filetypes.
+/// How a server's process starts when it isn't run on this machine as `command` in `root`: a
+/// server's project runs it over ssh, started here in `cwd`.
 #[derive(Debug, Clone, PartialEq)]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// A language server command for one or more filetypes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ServerSpec {
     /// Stable key: one process per key per root.
     pub key: String,
@@ -21,6 +30,9 @@ pub struct ServerSpec {
     pub root: PathBuf,
     /// Sent with `initialize`.
     pub initialization_options: Option<Value>,
+    /// Set for a server on another machine: how to start it from here.
+    #[serde(skip)]
+    pub launch: Option<Launch>,
 }
 
 impl ServerSpec {
@@ -34,6 +46,7 @@ impl ServerSpec {
                 .collect(),
             root: PathBuf::new(),
             initialization_options: None,
+            launch: None,
         }
     }
 
@@ -131,6 +144,11 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
 }
 
 fn which_uncached(cmd: &str) -> Option<PathBuf> {
+    which_in(&std::env::var_os("PATH")?, cmd)
+}
+
+/// A program in the folders of `path` (a PATH value).
+pub fn which_in(path: &std::ffi::OsStr, cmd: &str) -> Option<PathBuf> {
     if cmd.contains('/') || (cfg!(windows) && cmd.contains('\\')) {
         let p = PathBuf::from(cmd);
         return is_executable(&p).then_some(p);
@@ -145,8 +163,7 @@ fn which_uncached(cmd: &str) -> Option<PathBuf> {
     } else {
         vec![String::new()]
     };
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
+    std::env::split_paths(path).find_map(|dir| {
         exts.iter()
             .map(|e| dir.join(format!("{cmd}{e}")))
             .find(|p| is_executable(p))
@@ -170,6 +187,12 @@ fn is_executable(p: &Path) -> bool {
 
 type Which = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
+/// The project's files are on a server: its helper finds the servers, ssh runs them.
+struct Remote {
+    fs: duet_core::pfs::Fs,
+    host: String,
+}
+
 /// Finds the server for a file. Answers are cached per (project folder, filetype), project
 /// roots per (family, folder): opening files asks again for every file.
 pub struct ServerResolver {
@@ -179,6 +202,7 @@ pub struct ServerResolver {
     roots: HashMap<(String, PathBuf), PathBuf>,
     lookups: HashMap<(PathBuf, String), Option<ServerSpec>>,
     vue_plugin: Option<Option<PathBuf>>,
+    remote: Option<Remote>,
 }
 
 impl ServerResolver {
@@ -199,7 +223,16 @@ impl ServerResolver {
             roots: HashMap::new(),
             lookups: HashMap::new(),
             vue_plugin: None,
+            remote: None,
         }
+    }
+
+    /// For a project on a server (`fs` is its connection): the server's helper looks the
+    /// servers up there, and each runs over ssh.
+    pub fn remote(fs: duet_core::pfs::Fs, root: impl Into<PathBuf>, overrides: BTreeMap<String, LspEntry>) -> Self {
+        let mut r = Self::with_which(root, overrides, |_| None);
+        r.remote = fs.host().map(str::to_string).map(|host| Remote { fs, host });
+        r
     }
 
     pub fn root(&self) -> &Path {
@@ -224,6 +257,9 @@ impl ServerResolver {
     /// The server for a file: run in the file's project (its package in a monorepo), or in the
     /// workspace root when the file is not given or has none of its own.
     pub fn server_for(&mut self, filetype: &str, file: Option<&Path>) -> Option<ServerSpec> {
+        if self.remote.is_some() {
+            return self.remote_server_for(filetype, file);
+        }
         match self.overrides.get(filetype) {
             Some(LspEntry::Off(false)) => return None,
             Some(LspEntry::Server { command }) => {
@@ -262,6 +298,28 @@ impl ServerResolver {
         }
         let found = self.candidates(filetype, &dir).map(|mut spec| {
             spec.root = dir.clone();
+            spec
+        });
+        self.lookups.insert(key, found.clone());
+        found
+    }
+
+    /// [`server_for`](Self::server_for) on the server: asked once per (folder, filetype).
+    fn remote_server_for(&mut self, filetype: &str, file: Option<&Path>) -> Option<ServerSpec> {
+        let remote = self.remote.as_ref()?;
+        let dir = file.and_then(Path::parent).unwrap_or(&self.root).to_owned();
+        let key = (dir, filetype.to_owned());
+        if let Some(hit) = self.lookups.get(&key) {
+            return hit.clone();
+        }
+        let args = json!({ "root": self.root, "overrides": self.overrides, "filetype": filetype, "file": file });
+        let found = match remote.fs.ext(crate::remote::RESOLVE, args) {
+            Ok(v) => serde_json::from_value::<Option<ServerSpec>>(v).ok().flatten(),
+            // Lost connection or an old helper: asked again after a rescan.
+            Err(_) => None,
+        };
+        let found = found.map(|mut spec| {
+            spec.launch = Some(crate::remote::launch(&remote.host, &spec));
             spec
         });
         self.lookups.insert(key, found.clone());

@@ -223,7 +223,6 @@ impl CopaneApp {
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let wrap = config.editor.word_wrap;
-        // Git, search and formatters run where the files are; language servers only here, for now.
         let local = fs.is_local();
         let tree = TreeModel::new(fs.clone(), &root, config.tree.show_ignored);
         let ai = AiPane::new(fs.clone(), root.clone(), config.ai.clone(), ctx.clone());
@@ -237,7 +236,7 @@ impl CopaneApp {
             ctx: ctx.clone(),
             git: git::GitState::new(&fs, &root, ctx, config.git.scan_depth, config.git.detect_submodules),
             recent_cmds: vec![],
-            lsp: lsp::LspState::new(&root, &config, ctx, local),
+            lsp: lsp::LspState::new(&fs, &root, &config, ctx),
             caret_rect: None,
             recent_page: None,
             layout: duet_core::state::load_layout(),
@@ -736,7 +735,7 @@ impl CopaneApp {
         self.rv = review::ReviewState::new(self.fs.clone(), &root, &root);
         self.git = git::GitState::new(&self.fs, &root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.lsp.mgr.shutdown();
-        self.lsp = lsp::LspState::new(&root, &self.config, ctx, true);
+        self.lsp = lsp::LspState::new(&self.fs, &root, &self.config, ctx);
         self.root = root;
         duet_core::state::record_recent(&self.root);
         self.focus = if self.config.ai.start_hidden { Focus::Tree } else { Focus::Ai };

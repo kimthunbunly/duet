@@ -1019,6 +1019,7 @@ name = "duet-remote"
 version = "0.2.4"
 dependencies = [
  "duet-core",
+ "duet-lsp",
  "tempfile",
 ]
 

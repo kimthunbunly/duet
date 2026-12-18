@@ -235,6 +235,17 @@ impl LspManager {
         Self::with_resolver(resolver, on_event)
     }
 
+    /// Language servers for a project on a server (`fs` is its connection): found by its
+    /// helper and run there over ssh.
+    pub fn new_remote(
+        fs: duet_core::pfs::Fs,
+        root: impl Into<PathBuf>,
+        overrides: BTreeMap<String, LspEntry>,
+        on_event: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_resolver(ServerResolver::remote(fs, root, overrides), on_event)
+    }
+
     /// With a given server lookup (tests, or a resolver shared with something else).
     pub fn with_resolver(
         resolver: ServerResolver,

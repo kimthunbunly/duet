@@ -18,8 +18,12 @@ type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 const MAX_WATCHED_DIRS: usize = 20_000;
 
 /// What requests share: the output (watch events are written on their own) and the watches.
+/// Answers [`Req::Ext`] requests by name; `None`: not one it knows.
+pub type Ext = Arc<dyn Fn(&str, Value) -> Option<io::Result<Value>> + Send + Sync>;
+
 struct Server {
     version: String,
+    ext: Option<Ext>,
     out: Out,
     watches: Mutex<HashMap<u64, ServerWatch>>,
     next_watch: AtomicU64,
@@ -27,7 +31,7 @@ struct Server {
 
 /// PATH as the user's login shell sets it (nvm, npm, bun): ssh started this helper with the
 /// system's. Asked once, the first time a tool needs it.
-fn login_path() -> Option<&'static String> {
+pub fn login_path() -> Option<&'static String> {
     static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
         let script = format!("{}printf '%s' \"$PATH\"", super::pty::LOGIN_PATH);
@@ -203,6 +207,10 @@ impl Server {
                 }
                 to_json(serde_json::to_value(fs.run(&spec)?))?
             }
+            Req::Ext { name, args } => match self.ext.as_ref().and_then(|ext| ext(&name, args)) {
+                Some(r) => r?,
+                None => return Err(io::Error::new(io::ErrorKind::Unsupported, format!("this helper doesn't know \"{name}\""))),
+            },
             Req::ChooseFormatters { path, root, setting, lsp } => to_json(serde_json::to_value(fs.choose_formatters(&path, &root, setting, lsp)))?,
             Req::ScanRepos { root, depth, submodules } => to_json(serde_json::to_value(fs.scan_repos(&root, depth, submodules)))?,
             Req::Search { root, opts } => {
@@ -217,14 +225,19 @@ impl Server {
 /// Answer one request, as a helper with no watches would (tests, tools).
 pub fn handle(req: Req, version: &str) -> io::Result<Value> {
     let out: Out = Arc::new(Mutex::new(Box::new(io::sink())));
-    Server { version: version.into(), out, watches: Mutex::default(), next_watch: AtomicU64::new(1) }.handle(req)
+    Server { version: version.into(), ext: None, out, watches: Mutex::default(), next_watch: AtomicU64::new(1) }.handle(req)
 }
 
 /// Read requests until the input ends, answering each on its own thread (a walk doesn't hold up
 /// a read). Returns when the input closes; its watches stop then.
 pub fn serve(input: impl BufRead, output: impl Write + Send + 'static, version: &str) {
+    serve_with(input, output, version, None)
+}
+
+/// [`serve`], with `ext` answering [`Req::Ext`] requests.
+pub fn serve_with(input: impl BufRead, output: impl Write + Send + 'static, version: &str, ext: Option<Ext>) {
     let out: Out = Arc::new(Mutex::new(Box::new(output)));
-    let server = Arc::new(Server { version: version.into(), out: Arc::clone(&out), watches: Mutex::default(), next_watch: AtomicU64::new(1) });
+    let server = Arc::new(Server { version: version.into(), ext, out: Arc::clone(&out), watches: Mutex::default(), next_watch: AtomicU64::new(1) });
     let mut workers = vec![];
     for line in input.lines() {
         let Ok(line) = line else { break };

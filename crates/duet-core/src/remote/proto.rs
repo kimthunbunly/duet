@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bumped when a request or answer changes shape; Duet refuses a helper that answers another.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -37,6 +37,8 @@ pub enum Req {
     Run { spec: crate::pfs::RunSpec },
     ScanRepos { root: PathBuf, depth: u8, submodules: bool },
     Search { root: PathBuf, opts: crate::project_search::SearchOptions },
+    /// A request a crate above duet-core answers (the language server lookup: duet-lsp).
+    Ext { name: String, args: serde_json::Value },
     ChooseFormatters { path: PathBuf, root: PathBuf, setting: crate::config::Formatter, lsp: bool },
 }
 
@@ -138,6 +140,8 @@ pub fn error_to_wire(e: &io::Error) -> WireError {
         io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
         io::ErrorKind::IsADirectory => "is_a_directory",
         io::ErrorKind::NotADirectory => "not_a_directory",
+        io::ErrorKind::Unsupported => "unsupported",
+        io::ErrorKind::TimedOut => "timed_out",
         _ => "other",
     };
     WireError { kind: kind.into(), msg: e.to_string() }
@@ -153,6 +157,8 @@ pub fn error_from_wire(e: WireError) -> io::Error {
         "directory_not_empty" => io::ErrorKind::DirectoryNotEmpty,
         "is_a_directory" => io::ErrorKind::IsADirectory,
         "not_a_directory" => io::ErrorKind::NotADirectory,
+        "unsupported" => io::ErrorKind::Unsupported,
+        "timed_out" => io::ErrorKind::TimedOut,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, e.msg)

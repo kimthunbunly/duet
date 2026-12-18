@@ -86,6 +86,38 @@ fn passphrase_and_host_key_through_askpass() {
         assert!(out.ok() && !out.stdout.trim().is_empty());
     }
 
+    // A language server on the server (when the image has pylsp: DUET_E2E_LSP=1).
+    if std::env::var_os("DUET_E2E_LSP").is_some() {
+        use duet_lsp::{LspEvent, LspManager, LspResponse};
+        let py = home.join("project/app.py");
+        let text = "def greet(name):\n    return name\n\nclass Box:\n    pass\n";
+        fs.write(&py, text.as_bytes()).unwrap();
+        let mut mgr = LspManager::new_remote(fs.clone(), home.join("project"), Default::default(), || {});
+        mgr.open(&py, None, text);
+        let t = std::time::Instant::now();
+        let mut asked = None;
+        let mut names = vec![];
+        while t.elapsed() < std::time::Duration::from_secs(40) && names.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for ev in mgr.poll() {
+                match ev {
+                    LspEvent::ServerReady { server } => {
+                        println!("{server} ready on the server in {:?}", t.elapsed());
+                        asked = mgr.document_symbols(&py);
+                    }
+                    LspEvent::ServerFailed { server, message } => panic!("{server}: {message}"),
+                    LspEvent::Response { id, result: Ok(LspResponse::DocumentSymbols(syms)), .. } if Some(id) == asked => {
+                        names = syms.iter().map(|s| s.name.clone()).collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        println!("symbols from the server's pylsp: {names:?}");
+        assert!(names.contains(&"greet".to_string()) && names.contains(&"Box".to_string()), "{names:?}");
+        mgr.shutdown();
+    }
+
     // Terminals on the server, as the AI pane opens them (ssh -tt on the shared connection).
     use duet_core::remote::pty::{RemoteRun, ssh_command};
     let project = home.join("project");

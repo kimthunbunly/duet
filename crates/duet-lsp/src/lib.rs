@@ -13,6 +13,7 @@ pub mod edits;
 mod manager;
 pub mod positions;
 pub mod project_root;
+pub mod remote;
 pub mod rpc;
 pub mod servers;
 mod types;

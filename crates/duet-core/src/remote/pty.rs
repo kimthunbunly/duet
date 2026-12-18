@@ -56,8 +56,14 @@ pub fn script(cwd: &Path, run: &RemoteRun) -> String {
 /// The program and arguments that open a terminal on `host` running `run` in `cwd`: ssh with a
 /// terminal (`-tt`), on the shared connection, running [`script`] under sh.
 pub fn ssh_command(host: &str, cwd: &Path, run: &RemoteRun) -> (String, Vec<String>) {
+    ssh_run(host, cwd, run, true)
+}
+
+/// As [`ssh_command`]; `tty` false runs it on plain pipes (`-T`), for a program that speaks a
+/// protocol on stdio (a language server).
+pub fn ssh_run(host: &str, cwd: &Path, run: &RemoteRun, tty: bool) -> (String, Vec<String>) {
     let mut args = super::ssh::base_args();
-    args.push("-tt".into());
+    args.push(if tty { "-tt" } else { "-T" }.into());
     args.push("--".into());
     args.push(host.into());
     args.push(format!("sh -c {}", sh_quote(&script(cwd, run))));

@@ -112,6 +112,12 @@ pub trait ProjectFs: Send + Sync {
     /// files.
     fn choose_formatters(&self, path: &Path, root: &Path, setting: crate::config::Formatter, lsp_can_format: bool) -> Vec<crate::format::Formatter>;
 
+    /// A request only a server's helper answers ([`crate::remote::server::Ext`]); here, and
+    /// for names it doesn't know, `Unsupported`.
+    fn ext(&self, name: &str, _args: serde_json::Value) -> io::Result<serde_json::Value> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, format!("\"{name}\" runs only on a server")))
+    }
+
     /// Search the project's files (see `project_search::search_project`). `cancel` is honoured
     /// on this machine; a server's search runs to the end.
     fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String>;
