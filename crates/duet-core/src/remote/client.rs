@@ -181,7 +181,8 @@ impl Drop for Conn {
 /// A project folder on a server, read and written through `duet-remote`.
 pub struct RemoteFs {
     host: String,
-    conn: Arc<Conn>,
+    /// Replaced when Duet reconnects ([`RemoteFs::adopt`]).
+    conn: std::sync::RwLock<Arc<Conn>>,
     hello: Hello,
 }
 
@@ -211,19 +212,26 @@ impl RemoteFs {
                 proto::PROTOCOL
             )));
         }
-        Ok(Self { host: host.into(), conn: Arc::new(conn), hello })
+        Ok(Self { host: host.into(), conn: std::sync::RwLock::new(Arc::new(conn)), hello })
     }
 
     pub fn hello(&self) -> &Hello {
         &self.hello
     }
 
-    pub fn conn(&self) -> &Conn {
-        &self.conn
+    /// The connection in use now.
+    pub fn conn(&self) -> Arc<Conn> {
+        self.conn.read().unwrap().clone()
+    }
+
+    /// Use `fresh`'s connection from now on (a reconnect to the same host): every holder of
+    /// this RemoteFs follows. Watches made on the old one end with it: start them again.
+    pub fn adopt(&self, fresh: &RemoteFs) {
+        *self.conn.write().unwrap() = fresh.conn();
     }
 
     fn unit(&self, req: Req) -> io::Result<()> {
-        self.conn.call(req).map(|_| ())
+        self.conn().call(req).map(|_| ())
     }
 }
 
@@ -233,7 +241,7 @@ impl ProjectFs for RemoteFs {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let data: String = self.conn.call_as(Req::Read { path: path.into() })?;
+        let data: String = self.conn().call_as(Req::Read { path: path.into() })?;
         proto::decode_bytes(&data)
     }
 
@@ -242,15 +250,15 @@ impl ProjectFs for RemoteFs {
     }
 
     fn stat(&self, path: &Path) -> io::Result<Meta> {
-        self.conn.call_as::<WireMeta>(Req::Stat { path: path.into() }).map(Into::into)
+        self.conn().call_as::<WireMeta>(Req::Stat { path: path.into() }).map(Into::into)
     }
 
     fn lstat(&self, path: &Path) -> io::Result<Meta> {
-        self.conn.call_as::<WireMeta>(Req::Lstat { path: path.into() }).map(Into::into)
+        self.conn().call_as::<WireMeta>(Req::Lstat { path: path.into() }).map(Into::into)
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<Entry>> {
-        let es: Vec<WireEntry> = self.conn.call_as(Req::ReadDir { path: path.into() })?;
+        let es: Vec<WireEntry> = self.conn().call_as(Req::ReadDir { path: path.into() })?;
         Ok(es.into_iter().map(|e| Entry { name: e.name, is_dir: e.is_dir, is_file: e.is_file, is_symlink: e.is_symlink }).collect())
     }
 
@@ -275,7 +283,7 @@ impl ProjectFs for RemoteFs {
     }
 
     fn walk_files(&self, root: &Path, limit: usize) -> WalkResult {
-        let w: WireWalk = self.conn.call_as(Req::Walk { root: root.into(), limit }).unwrap_or_default();
+        let w: WireWalk = self.conn().call_as(Req::Walk { root: root.into(), limit }).unwrap_or_default();
         WalkResult { files: w.files, truncated: w.truncated }
     }
 
@@ -284,41 +292,42 @@ impl ProjectFs for RemoteFs {
     }
 
     fn watch(&self, root: &Path, wake: Wake) -> io::Result<Watch> {
-        let id: u64 = self.conn.call_as(Req::Watch { root: root.into() })?;
+        let conn = self.conn();
+        let id: u64 = conn.call_as(Req::Watch { root: root.into() })?;
         let pending: Arc<Mutex<std::collections::BTreeSet<PathBuf>>> = Arc::default();
         let p = Arc::clone(&pending);
-        self.conn.watches.lock().unwrap().insert(
+        conn.watches.lock().unwrap().insert(
             id,
             Box::new(move |paths| {
                 p.lock().unwrap().extend(paths);
                 wake();
             }),
         );
-        Ok(Watch::new(pending, Box::new(RemoteWatch { conn: Arc::clone(&self.conn), id })))
+        Ok(Watch::new(pending, Box::new(RemoteWatch { conn, id })))
     }
 
     fn connected(&self) -> bool {
-        self.conn.is_alive()
+        self.conn().is_alive()
     }
 
     fn run(&self, spec: &RunSpec) -> io::Result<RunOutput> {
-        self.conn.call_as(Req::Run { spec: spec.clone() })
+        self.conn().call_as(Req::Run { spec: spec.clone() })
     }
 
     fn scan_repos(&self, root: &Path, depth: u8, submodules: bool) -> Vec<PathBuf> {
-        self.conn.call_as(Req::ScanRepos { root: root.into(), depth, submodules }).unwrap_or_default()
+        self.conn().call_as(Req::ScanRepos { root: root.into(), depth, submodules }).unwrap_or_default()
     }
 
     fn choose_formatters(&self, path: &Path, root: &Path, setting: crate::config::Formatter, lsp: bool) -> Vec<crate::format::Formatter> {
-        self.conn.call_as(Req::ChooseFormatters { path: path.into(), root: root.into(), setting, lsp }).unwrap_or_default()
+        self.conn().call_as(Req::ChooseFormatters { path: path.into(), root: root.into(), setting, lsp }).unwrap_or_default()
     }
 
     fn ext(&self, name: &str, args: serde_json::Value) -> io::Result<serde_json::Value> {
-        self.conn.call(Req::Ext { name: name.into(), args })
+        self.conn().call(Req::Ext { name: name.into(), args })
     }
 
     fn search(&self, root: &Path, opts: &crate::project_search::SearchOptions, _cancel: &std::sync::atomic::AtomicBool) -> Result<crate::project_search::SearchResults, String> {
-        self.conn.call_as(Req::Search { root: root.into(), opts: opts.clone() }).map_err(|e| e.to_string())
+        self.conn().call_as(Req::Search { root: root.into(), opts: opts.clone() }).map_err(|e| e.to_string())
     }
 }
 
@@ -502,6 +511,55 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
+    }
+
+    /// A writer the test can cut: the helper then sees its input end, and stops.
+    struct Cuttable(Arc<Mutex<Option<io::PipeWriter>>>);
+
+    impl Write for Cuttable {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.0.lock().unwrap().as_mut() {
+                Some(w) => w.write(buf),
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reconnect_carries_on_for_everyone_holding_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.txt");
+        std::fs::write(&a, "one").unwrap();
+        let (to_server_r, to_server_w) = io::pipe().unwrap();
+        let (from_server_r, from_server_w) = io::pipe().unwrap();
+        std::thread::spawn(move || server::serve(BufReader::new(to_server_r), from_server_w, "test"));
+        let cut = Arc::new(Mutex::new(Some(to_server_w)));
+        // As the app keeps it: the RemoteFs, and the project's files (the same) everywhere.
+        let remote = Arc::new(RemoteFs::new("box", Conn::new(from_server_r, Cuttable(cut.clone()))).unwrap());
+        let held: crate::pfs::Fs = remote.clone();
+        assert_eq!(held.read(&a).unwrap(), b"one");
+
+        // The network goes: calls fail at once, nothing hangs.
+        cut.lock().unwrap().take();
+        for _ in 0..50 {
+            if !held.connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!held.connected());
+        assert!(held.read(&a).is_err());
+
+        // Connected again: the same project (every holder of it) works on the new connection.
+        let fresh = connect();
+        remote.adopt(&fresh);
+        drop(fresh);
+        assert!(held.connected());
+        held.write(&a, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "two");
     }
 
     #[test]

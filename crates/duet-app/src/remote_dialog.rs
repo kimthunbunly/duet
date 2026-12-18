@@ -6,7 +6,7 @@
 //! an empty path field) goes up, Ctrl/Cmd+Enter opens the folder shown, Esc goes back or closes.
 
 use crate::style::{self, c};
-use duet_core::pfs::{Fs, ProjectFs};
+use duet_core::pfs::ProjectFs;
 use duet_core::remote::askpass::Question;
 use duet_core::remote::{self, ConnectError, Prompter, RemoteFs, SshHost, Step};
 use duet_core::theme::ui as col;
@@ -18,7 +18,9 @@ use std::time::Duration;
 
 pub enum RemoteAction {
     /// Open this folder on this server as a project.
-    Open { host: String, root: PathBuf, fs: Fs },
+    Open { host: String, root: PathBuf, fs: Arc<RemoteFs> },
+    /// Connected again to a host whose connection was lost: its projects take this one.
+    Reconnected { host: String, fs: RemoteFs },
     Close,
 }
 
@@ -90,11 +92,22 @@ pub struct RemoteDialog {
     query: String,
     sel: usize,
     stage: Stage,
+    /// Reconnecting to this host for its open projects (no folder to pick).
+    reconnecting: Option<String>,
 }
 
 impl RemoteDialog {
     pub fn new() -> Self {
-        Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts }
+        Self { hosts: remote::user_hosts(), query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None }
+    }
+
+    /// Connect to `host` again for projects whose connection was lost: ssh's questions are
+    /// asked here, as when opening.
+    pub fn reconnect(host: &str, ctx: &egui::Context) -> Self {
+        let mut d = Self::new();
+        d.reconnecting = Some(host.to_string());
+        d.connect(host.to_string(), ctx);
+        d
     }
 
     /// Hosts matching the filter.
@@ -168,6 +181,9 @@ impl RemoteDialog {
             _ => {}
         }
         if let Some((host, fs)) = browse_with {
+            if self.reconnecting.is_some() {
+                return Some(RemoteAction::Reconnected { host, fs });
+            }
             self.start_browse(host, fs, ctx);
         } else if let Some(s) = next {
             self.stage = s;
@@ -301,6 +317,9 @@ impl RemoteDialog {
                 });
                 if esc {
                     // The thread finishes on its own; its answer is dropped.
+                    if self.reconnecting.is_some() {
+                        return Some(RemoteAction::Close);
+                    }
                     self.stage = Stage::Hosts;
                 }
             }
@@ -310,13 +329,15 @@ impl RemoteDialog {
                 ui.label(RichText::new(msg.as_str()).color(c(col::ERROR)));
                 ui.add_space(8.0);
                 let mut retry = enter;
+                let mut back = esc;
                 ui.horizontal(|ui| {
                     retry |= ui.button("Try again").clicked();
-                    if ui.button("Back").clicked() {
-                        self.stage = Stage::Hosts;
-                    }
+                    back |= ui.button(if self.reconnecting.is_some() { "Close" } else { "Back" }).clicked();
                 });
-                if esc {
+                if back {
+                    if self.reconnecting.is_some() {
+                        return Some(RemoteAction::Close);
+                    }
                     self.stage = Stage::Hosts;
                 } else if retry {
                     self.connect(host, ui.ctx());
@@ -416,8 +437,7 @@ impl RemoteDialog {
             ui.label(RichText::new(format!("{keys} open · ⏎ into folder · ⌫ up · Esc back")).size(11.5).color(c(col::DIM)));
         });
         if open {
-            let fs: Fs = b.fs.clone();
-            return Some(RemoteAction::Open { host: b.host.clone(), root: b.dir.clone(), fs });
+            return Some(RemoteAction::Open { host: b.host.clone(), root: b.dir.clone(), fs: b.fs.clone() });
         }
         if let Some(d) = go {
             b.go(d, &ctx);
@@ -488,7 +508,7 @@ mod tests {
     #[test]
     fn a_passphrase_is_typed_into_the_question_and_sent() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None };
         let (tx, rx) = channel();
         let (reply_tx, reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();
@@ -512,7 +532,7 @@ mod tests {
     #[test]
     fn a_field_behind_that_grabs_focus_gets_none_of_the_typing() {
         let ctx = egui::Context::default();
-        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts };
+        let mut d = RemoteDialog { hosts: vec![], query: String::new(), sel: 0, stage: Stage::Hosts, reconnecting: None };
         let (tx, rx) = channel();
         let (reply_tx, _reply_rx) = channel();
         tx.send(ConnMsg::Ask(Question::new("Enter passphrase for key '/k': "), reply_tx)).unwrap();

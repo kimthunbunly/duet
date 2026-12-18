@@ -15,6 +15,7 @@ mod formatting;
 mod workspace;
 mod agents;
 mod search;
+mod link;
 pub use projects::{ProjectReq, ProjectTab};
 pub use workspace::Leave;
 
@@ -143,8 +144,10 @@ pub struct CopaneApp {
     root: PathBuf,
     /// Where the project's files are: this machine, or a server over SSH.
     fs: Fs,
-    /// The lost connection has been reported.
-    lost_said: bool,
+    /// The connection of a server's project (the same as `fs`), to reconnect it.
+    remote: Option<std::sync::Arc<duet_core::remote::RemoteFs>>,
+    /// The connection to the server is lost: trying to get it back.
+    lost: Option<link::Lost>,
     config: Config,
     keymap: Keymap,
     tree: TreeModel,
@@ -214,8 +217,10 @@ impl CopaneApp {
     }
 
     /// A project in a folder on a server, over a connection made by Open Remote.
-    pub fn new_remote(ctx: &egui::Context, fs: Fs, root: PathBuf) -> Self {
-        Self::with_fs(ctx, fs, root, None, None)
+    pub fn new_remote(ctx: &egui::Context, remote: std::sync::Arc<duet_core::remote::RemoteFs>, root: PathBuf) -> Self {
+        let mut app = Self::with_fs(ctx, remote.clone(), root, None, None);
+        app.remote = Some(remote);
+        app
     }
 
     fn with_fs(ctx: &egui::Context, fs: Fs, root: PathBuf, open: Option<PathBuf>, restored: Option<duet_core::state::RestoreState>) -> Self {
@@ -256,7 +261,8 @@ impl CopaneApp {
             pending_question: None,
             buffers: BufferStore::new(fs.clone(), &root),
             fs,
-            lost_said: false,
+            remote: None,
+            lost: None,
             tree,
             ai_visible: !config.ai.start_hidden,
             config,
@@ -724,6 +730,8 @@ impl CopaneApp {
 
     fn switch_root(&mut self, root: PathBuf, ctx: &egui::Context) {
         self.fs = duet_core::pfs::local();
+        self.remote = None;
+        self.lost = None;
         self.tree = TreeModel::new(self.fs.clone(), &root, self.config.tree.show_ignored);
         self.buffers = BufferStore::new(self.fs.clone(), &root);
         self.watcher = FileWatcher::start(&self.fs, &root, ctx.clone()).ok();
@@ -893,14 +901,6 @@ impl CopaneApp {
     }
 
     fn handle_fs_changes(&mut self) {
-        if !self.lost_said && !self.fs.connected() {
-            self.lost_said = true;
-            let host = self.fs.host().unwrap_or("the server").to_string();
-            self.notify(
-                format!("Lost the connection to {host}: files can't be read or saved. Unsaved tabs stay open; close the project and open it again with Open Remote."),
-                NoticeKind::Error,
-            );
-        }
         let Some(w) = &self.watcher else { return };
         let paths = w.drain();
         if paths.is_empty() {
@@ -1660,6 +1660,7 @@ impl eframe::App for CopaneApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leave(Leave::Quit, &ctx);
         }
+        self.link_tick(&ctx);
         self.handle_fs_changes();
         self.review_tick(&ctx);
         self.syntax_tick();

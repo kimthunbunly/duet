@@ -146,4 +146,22 @@ fn passphrase_and_host_key_through_askpass() {
     let (_, out) = run_it(&RemoteRun::Shell, "echo here=$(pwd)\nexit\n");
     println!("shell: {out}");
     assert!(out.contains("here=/home/dev/project"), "{out}");
+
+    // The helper dies on the server: Duet notices, and reconnects without asking anything
+    // (ssh's shared connection is still up), as the app does in the background.
+    let remote = std::sync::Arc::new(connect(&host, &|_| {}, None).unwrap());
+    let project_fs: duet_core::pfs::Fs = remote.clone();
+    let _ = project_fs.run(&duet_core::pfs::RunSpec::new("sh", &["-c", "kill -9 $PPID"], &home));
+    let t = std::time::Instant::now();
+    while project_fs.connected() && t.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!project_fs.connected(), "the lost helper is noticed");
+    assert!(project_fs.read(&home.join("project/src/main.rs")).is_err());
+    let t = std::time::Instant::now();
+    let fresh = connect(&host, &|_| {}, None).unwrap_or_else(|e| panic!("reconnect: {e}"));
+    remote.adopt(&fresh);
+    println!("reconnected after the helper died in {:?}", t.elapsed());
+    assert!(project_fs.connected());
+    assert!(project_fs.read(&home.join("project/src/main.rs")).is_ok());
 }

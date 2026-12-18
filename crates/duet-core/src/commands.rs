@@ -7,6 +7,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file.openRecent", "Open recent folder…"),
     ("project.open", "Open a folder in a new project tab…"),
     ("project.openRemote", "Open a folder on a server over SSH…"),
+    ("project.reconnect", "Reconnect to the server"),
     ("project.next", "Next project tab"),
     ("project.prev", "Previous project tab"),
     ("project.close", "Close this project tab"),

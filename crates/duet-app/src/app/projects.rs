@@ -30,6 +30,8 @@ pub enum ProjectReq {
     Open(PathBuf),
     /// Show Open Remote (a folder on a server over SSH).
     OpenRemote,
+    /// Connect to this host again, asking for a passphrase if ssh needs one.
+    Reconnect(String),
     /// Close the tab at this index (the shell asks that project about unsaved work first).
     Close(usize),
 }
@@ -87,6 +89,7 @@ impl CopaneApp {
     /// Every frame while another project is in front: what keeps a project alive. Returns a
     /// notice for the visible project (an agent finished, or waits).
     pub fn background_tick(&mut self, ctx: &egui::Context) -> Option<(String, bool)> {
+        self.link_tick(ctx);
         self.handle_fs_changes();
         self.review_tick(ctx);
         self.git_tick();
@@ -123,6 +126,7 @@ impl CopaneApp {
             }
             "project.open" => self.open_recent_page(true),
             "project.openRemote" => self.project_req = Some(ProjectReq::OpenRemote),
+            "project.reconnect" => self.reconnect_command(),
             "project.close" => self.request_close(ctx),
             _ => return false,
         }

@@ -84,12 +84,19 @@ impl Shell {
                 self.remote = None;
                 self.open_remote(ctx, &host, root, fs);
             }
+            Some(remote_dialog::RemoteAction::Reconnected { host, fs }) => {
+                self.remote = None;
+                // Every project on that host takes the new connection.
+                for p in self.projects.iter_mut().filter(|p| p.host() == Some(host.as_str())) {
+                    p.reconnected(&fs, ctx);
+                }
+            }
             None => {}
         }
     }
 
     /// A folder on a server, over the connection Open Remote made.
-    fn open_remote(&mut self, ctx: &egui::Context, host: &str, root: PathBuf, fs: duet_core::pfs::Fs) {
+    fn open_remote(&mut self, ctx: &egui::Context, host: &str, root: PathBuf, fs: std::sync::Arc<duet_core::remote::RemoteFs>) {
         if let Some(i) = self.projects.iter().position(|p| p.host() == Some(host) && p.root() == root) {
             self.switch(i);
             return;
@@ -189,6 +196,7 @@ impl eframe::App for Shell {
             Some(app::ProjectReq::Switch(i)) => self.switch(i),
             Some(app::ProjectReq::Open(root)) => self.open(&ctx, root),
             Some(app::ProjectReq::OpenRemote) => self.remote = Some(remote_dialog::RemoteDialog::new()),
+            Some(app::ProjectReq::Reconnect(host)) => self.remote = Some(remote_dialog::RemoteDialog::reconnect(&host, &ctx)),
             Some(app::ProjectReq::Close(i)) if i < self.projects.len() => {
                 self.switch(i);
                 self.projects[i].request_close(&ctx);

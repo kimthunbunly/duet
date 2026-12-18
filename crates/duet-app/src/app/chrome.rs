@@ -317,6 +317,15 @@ impl CopaneApp {
                     cmd = Some("lsp.problems");
                 }
             }
+            if let Some((host, why)) = self.lost_link() {
+                let tip = match why {
+                    Some(e) => format!("Trying again in the background. Last try: {e}\nClick to reconnect now (asks for a passphrase if ssh needs one)."),
+                    None => "Trying again in the background. Click to reconnect now (asks for a passphrase if ssh needs one).".into(),
+                };
+                if item(ui, small(format!("{} {host}: disconnected · Reconnect", icon::WARNING), col::ERROR), &tip) {
+                    cmd = Some("project.reconnect");
+                }
+            }
             let n = self.rv.review.len();
             if n > 0 && item(ui, small(format!("{} {n} to review", icon::SPARKLE), col::AI_EDIT), "Review the AI's changes") {
                 cmd = Some("ai.nextChange");
