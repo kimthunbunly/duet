@@ -2,6 +2,7 @@
 //! `ai/alerts.ts`, `ai/terminalLinks.ts`, `ai/claudeSession.ts`).
 
 use crate::files::{IgnoreMatcher, list_dir};
+use crate::pfs::{Fs, ProjectFs};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -50,29 +51,29 @@ pub struct Service {
 const DEV_SCRIPTS: &[&str] = &["dev", "start:dev", "serve", "watch"];
 const MAX_DEPTH: usize = 3;
 
-fn runner(dir: &Path, root: &Path) -> &'static str {
+fn runner(fs: &dyn ProjectFs, dir: &Path, root: &Path) -> &'static str {
     let dirs: Vec<&Path> = if dir == root { vec![dir] } else { vec![dir, root] };
     for d in dirs {
-        if d.join("bun.lock").exists() || d.join("bun.lockb").exists() {
+        if fs.exists(&d.join("bun.lock")) || fs.exists(&d.join("bun.lockb")) {
             return "bun run";
         }
-        if d.join("pnpm-lock.yaml").exists() {
+        if fs.exists(&d.join("pnpm-lock.yaml")) {
             return "pnpm run";
         }
-        if d.join("yarn.lock").exists() {
+        if fs.exists(&d.join("yarn.lock")) {
             return "yarn";
         }
     }
     "npm run"
 }
 
-fn package_service(dir: &Path, root: &Path) -> Option<Service> {
-    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+fn package_service(fs: &dyn ProjectFs, dir: &Path, root: &Path) -> Option<Service> {
+    let text = fs.read_to_string(&dir.join("package.json")).ok()?;
     let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
     let scripts = pkg.get("scripts")?.as_object()?;
     let script = DEV_SCRIPTS.iter().find(|s| scripts.get(**s).is_some_and(|v| v.is_string()))?;
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Some(Service { name, command: format!("{} {script}", runner(dir, root)), cwd: dir.to_path_buf() })
+    Some(Service { name, command: format!("{} {script}", runner(fs, dir, root)), cwd: dir.to_path_buf() })
 }
 
 /// `docker compose up` when there's a compose file, then each package's dev script (the root's
@@ -125,14 +126,15 @@ pub fn asks_to_trust(screen: &str) -> bool {
 /// The words typed before the changes to review.
 pub const REVIEW_PROMPT: &str = "Review these changes for bugs, risky edits and missing tests. Don't change anything yet: ";
 
-pub fn detect_services(root: &Path) -> Vec<Service> {
+pub fn detect_services(fs: &Fs, root: &Path) -> Vec<Service> {
     let mut out = vec![];
-    if ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"].iter().any(|f| root.join(f).exists()) {
+    if ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"].iter().any(|f| fs.exists(&root.join(f))) {
         out.push(Service { name: "docker".into(), command: "docker compose up".into(), cwd: root.to_path_buf() });
     }
-    let mut matcher = IgnoreMatcher::new(root);
+    let mut matcher = IgnoreMatcher::new(fs.clone(), root);
     fn visit(dir: &Path, root: &Path, depth: usize, m: &mut IgnoreMatcher, out: &mut Vec<Service>) {
-        if let Some(s) = package_service(dir, root) {
+        let fs = m.fs().clone();
+        if let Some(s) = package_service(fs.as_ref(), dir, root) {
             out.push(s);
         }
         if depth >= MAX_DEPTH {
@@ -156,9 +158,9 @@ pub fn detect_services(root: &Path) -> Vec<Service> {
 }
 
 /// Services from the config when it lists any, else the detected ones.
-pub fn services_for(root: &Path, configured: &[crate::config::ServiceEntry]) -> Vec<Service> {
+pub fn services_for(fs: &Fs, root: &Path, configured: &[crate::config::ServiceEntry]) -> Vec<Service> {
     if configured.is_empty() {
-        return detect_services(root);
+        return detect_services(fs, root);
     }
     configured
         .iter()
@@ -453,7 +455,7 @@ mod tests {
             ("packages/lib/package.json", r#"{"scripts":{"build":"tsc"}}"#),
             ("compose.yml", ""),
         ]);
-        let s = detect_services(d.path());
+        let s = detect_services(&crate::pfs::local(), d.path());
         let names: Vec<_> = s.iter().map(|s| (s.name.as_str(), s.command.as_str())).collect();
         let root_name = d.path().file_name().unwrap().to_str().unwrap();
         assert_eq!(names, vec![("docker", "docker compose up"), (root_name, "bun run dev"), ("api", "bun run start:dev")]);

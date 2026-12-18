@@ -71,10 +71,10 @@ impl CopaneApp {
             // Live text; the id keeps versions of different buffers apart.
             return (b.text.text(), b.text.version.wrapping_mul(1_000_003) ^ b.id);
         }
-        let mtime = std::fs::metadata(source).and_then(|m| m.modified()).ok();
+        let mtime = self.fs.stat(source).ok().and_then(|m| m.mtime);
         let fresh = self.pv.disk.get(source).is_some_and(|(m, _, _)| *m == mtime);
         if !fresh {
-            let text = std::fs::read_to_string(source).unwrap_or_default();
+            let text = self.fs.read_to_string(source).unwrap_or_default();
             let version = duet_core::fileio::hash_text(&text);
             self.pv.disk.insert(source.to_path_buf(), (mtime, text, version));
         }
@@ -90,7 +90,7 @@ impl CopaneApp {
             BufKind::Text => false,
             BufKind::Image => {
                 let path = b.path.clone();
-                let view = self.pv.images.entry(id).or_insert_with(|| ImageView::open(&path));
+                let view = self.pv.images.entry(id).or_insert_with(|| ImageView::open(self.fs.clone(), &path));
                 match view {
                     Ok(v) => v.show(ui, focused),
                     Err(e) => {
@@ -105,7 +105,8 @@ impl CopaneApp {
             BufKind::Preview { source } => {
                 let (text, version) = self.markdown_text(&source);
                 let base = source.parent().unwrap_or(&self.root).to_path_buf();
-                let view = self.pv.markdown.entry(id).or_default();
+                let fs = self.fs.clone();
+                let view = self.pv.markdown.entry(id).or_insert_with(|| MarkdownView::with_fs(fs));
                 let out = view.show(ui, &text, &base, version, focused);
                 if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
                     self.focus = Focus::Editor;
@@ -141,7 +142,8 @@ impl CopaneApp {
         let mut link = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
             ui.set_clip_rect(right);
-            let view = self.pv.side.entry(path.clone()).or_default();
+            let fs = self.fs.clone();
+            let view = self.pv.side.entry(path.clone()).or_insert_with(|| MarkdownView::with_fs(fs));
             link = view.show(ui, &text, &base, version, false).open_link;
         });
         if let Some(l) = link {
@@ -162,10 +164,10 @@ impl CopaneApp {
         }
         let decoded = file.replace("%20", " ");
         let path = base.join(&decoded);
-        if !path.exists() {
+        let Ok(meta) = self.fs.stat(&path) else {
             return self.notify(format!("{decoded} not found"), NoticeKind::Warn);
-        }
-        if path.is_dir() {
+        };
+        if meta.is_dir {
             self.tree.reveal(&path);
             self.focus = Focus::Tree;
         } else {

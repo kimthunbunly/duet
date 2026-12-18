@@ -27,6 +27,7 @@ use duet_core::buffers::{BufferId, BufferStore, DiskChange};
 use duet_core::config::{Config, config_path, config_read_path, load_config};
 use duet_core::files::{WalkResult, walk_files};
 use duet_core::fuzzy::{FuzzyMatch, fuzzy_filter};
+use duet_core::pfs::Fs;
 use duet_core::icons::icon_for;
 use duet_core::keymap::{Keymap, Layer, pretty_keys};
 use duet_core::theme::ui as col;
@@ -140,6 +141,8 @@ struct FileList {
 
 pub struct CopaneApp {
     root: PathBuf,
+    /// Where the project's files are: this machine, or a server over SSH.
+    fs: Fs,
     config: Config,
     keymap: Keymap,
     tree: TreeModel,
@@ -207,11 +210,12 @@ impl CopaneApp {
         let (config, warning) = load_config(&config_read_path());
         let (keymap, unknown) = Keymap::build(&config.keys, config.key_style.is_mac());
         let wrap = config.editor.word_wrap;
-        let tree = TreeModel::new(&root, config.tree.show_ignored);
-        let ai = AiPane::new(root.clone(), config.ai.clone(), ctx.clone());
+        let fs = duet_core::pfs::local();
+        let tree = TreeModel::new(fs.clone(), &root, config.tree.show_ignored);
+        let ai = AiPane::new(fs.clone(), root.clone(), config.ai.clone(), ctx.clone());
         let mut app = Self {
             ai,
-            rv: review::ReviewState::new(&root),
+            rv: review::ReviewState::new(fs.clone(), &root),
             ed: editing::EditorState::new(ctx, wrap),
             pv: preview::Previews::default(),
             nav: duet_core::nav::NavHistory::new(),
@@ -236,7 +240,8 @@ impl CopaneApp {
             picker_recent: 0,
             tab_wheel: 0.0,
             pending_question: None,
-            buffers: BufferStore::new(&root),
+            buffers: BufferStore::new(fs.clone(), &root),
+            fs,
             tree,
             ai_visible: !config.ai.start_hidden,
             config,
@@ -308,8 +313,9 @@ impl CopaneApp {
             self.files.loading = true;
             let slot = Arc::clone(&self.files.result);
             let root = self.root.clone();
+            let fs = self.fs.clone();
             std::thread::spawn(move || {
-                let r = walk_files(&root, 50_000);
+                let r = walk_files(&fs, &root, 50_000);
                 *slot.lock().unwrap() = Some(r);
             });
         }
@@ -401,7 +407,7 @@ impl CopaneApp {
             },
             "buffer.reloadFromDisk" => {
                 if let Some(id) = self.buffers.active_id() {
-                    let gone = self.buffers.active().is_some_and(|b| !b.path.exists());
+                    let gone = self.buffers.active().is_some_and(|b| !self.fs.exists(&b.path));
                     if gone {
                         let key = self.keymap.shortcut_for("file.save").unwrap_or_default();
                         self.notify(format!("The file is no longer on disk; your version is kept ({key} saves it)"), NoticeKind::Warn);
@@ -691,15 +697,16 @@ impl CopaneApp {
 
 
     fn switch_root(&mut self, root: PathBuf, ctx: &egui::Context) {
-        self.tree = TreeModel::new(&root, self.config.tree.show_ignored);
-        self.buffers = BufferStore::new(&root);
+        self.fs = duet_core::pfs::local();
+        self.tree = TreeModel::new(self.fs.clone(), &root, self.config.tree.show_ignored);
+        self.buffers = BufferStore::new(self.fs.clone(), &root);
         self.watcher = FileWatcher::start(&root, ctx.clone()).ok();
         self.forget_file_list();
         self.ai.shutdown();
-        self.ai = AiPane::new(root.clone(), self.config.ai.clone(), ctx.clone());
+        self.ai = AiPane::new(self.fs.clone(), root.clone(), self.config.ai.clone(), ctx.clone());
         let old = self.root.clone();
         self.rv.save_now(&old);
-        self.rv = review::ReviewState::new(&root);
+        self.rv = review::ReviewState::new(self.fs.clone(), &root);
         self.git = git::GitState::new(&root, ctx, self.config.git.scan_depth, self.config.git.detect_submodules);
         self.lsp.mgr.shutdown();
         self.lsp = lsp::LspState::new(&root, &self.config, ctx);
@@ -1160,7 +1167,7 @@ impl CopaneApp {
             self.notify(msg, if warn { NoticeKind::Warn } else { NoticeKind::Info });
         }
         if let Some((path, line, col)) = out.open_file {
-            if path.is_file() {
+            if self.fs.is_file(&path) {
                 self.record_jump();
                 self.open_file(&path);
                 if let Some(b) = self.buffers.active_mut() {

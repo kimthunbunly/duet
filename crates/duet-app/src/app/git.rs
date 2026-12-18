@@ -558,7 +558,7 @@ impl CopaneApp {
                     let Some(head) = head else { continue };
                     let now = match self.buffers.by_path(&path) {
                         Some(b) => Some(b.text.text()),
-                        None => std::fs::read_to_string(&path).ok(),
+                        None => self.fs.read_to_string(&path).ok(),
                     };
                     if now.is_some_and(|n| lf(&n) == lf(&head)) {
                         self.rv.review.accept_file(&path);

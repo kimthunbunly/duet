@@ -71,12 +71,12 @@ struct FileView {
 }
 
 impl ReviewState {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(fs: duet_core::pfs::Fs, root: &Path) -> Self {
         let state_path = review_state_path(root);
         let mut review = AiReview::default();
         review.load(&state_path);
         Self {
-            turns: TurnLog::new(root),
+            turns: TurnLog::new(fs, root),
             review,
             state_path,
             last_save: Instant::now(),
@@ -97,7 +97,7 @@ impl ReviewState {
 fn text_now(app: &CopaneApp, path: &Path) -> Option<String> {
     match app.buffers.by_path(path) {
         Some(b) => Some(b.text.text()),
-        None => std::fs::read_to_string(path).ok().map(|t| t.replace("\r\n", "\n")),
+        None => app.fs.read_to_string(path).ok().map(|t| t.replace("\r\n", "\n")),
     }
 }
 
@@ -210,7 +210,7 @@ impl CopaneApp {
             return;
         }
         for p in paths {
-            if p.is_dir() || self.tree.matcher.is_ignored(p, false) {
+            if self.fs.is_dir(p) || self.tree.matcher.is_ignored(p, false) {
                 continue;
             }
             let hint = self.buffers.by_path(p).map(|b| b.disk_text.clone());
@@ -539,7 +539,7 @@ impl CopaneApp {
         for t in self.rv.turns.turns.iter().rev() {
             let mut files = vec![];
             for f in &t.files {
-                let now = now_text.entry(f.path.clone()).or_insert_with(|| std::fs::read_to_string(&f.path).ok().map(|s| s.replace("\r\n", "\n"))).clone();
+                let now = now_text.entry(f.path.clone()).or_insert_with(|| self.fs.read_to_string(&f.path).ok().map(|s| s.replace("\r\n", "\n"))).clone();
                 let hs = if f.known { hunks(f.before.as_deref().unwrap_or(""), now.as_deref().unwrap_or("")) } else { vec![] };
                 let (added, removed) = counts(&hs);
                 let rel = f.path.strip_prefix(&self.root).unwrap_or(&f.path).to_string_lossy().into_owned();

@@ -130,6 +130,8 @@ pub struct AiPane {
     pub sessions: Vec<Session>,
     pub active: usize,
     next_id: u64,
+    /// Where the project's files are.
+    fs: duet_core::pfs::Fs,
     root: PathBuf,
     config: AiConfig,
     services: Option<Vec<Service>>,
@@ -171,11 +173,11 @@ fn now_ms() -> u64 {
 }
 
 impl AiPane {
-    pub fn new(root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
+    pub fn new(fs: duet_core::pfs::Fs, root: PathBuf, config: AiConfig, ctx: egui::Context) -> Self {
         let config_notify = config.notify;
         let (wt_tx, wt_rx) = std::sync::mpsc::channel();
         let repo = duet_core::git::GitRepo::discover(&root);
-        Self { sessions: vec![], active: 0, next_id: 1, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
+        Self { sessions: vec![], active: 0, next_id: 1, fs, root, config, services: None, run_only: false, menu_open: false, menu_sel: 0, skip_text: false, started: false, ctx: ctx.clone(), pending_submit: None, sentinel: Sentinel::start(config_notify, ctx), repo, leftovers: vec![], wt_tx, wt_rx, pending_notice: None, restore: None }
     }
 
     /// The default agent, started the first time the pane shows.
@@ -1393,7 +1395,7 @@ impl AiPane {
 
     /// The menu with just the project's dev servers. Err: there are none.
     pub fn open_run(&mut self) -> Result<(), &'static str> {
-        let services = ai::services_for(&self.root, &self.config.services);
+        let services = ai::services_for(&self.fs, &self.root, &self.config.services);
         if services.is_empty() {
             return Err("No dev servers found: add a \"dev\" script to a package.json, or list them in the config (\"ai\": { \"services\": [...] })");
         }
@@ -1412,7 +1414,7 @@ impl AiPane {
             let open: Vec<&str> = self.sessions.iter().filter_map(|s| s.branch.as_deref()).collect();
             self.leftovers = duet_core::worktree::leftover_worktrees(repo, &self.root, &open);
         }
-        self.services = Some(ai::services_for(&self.root, &self.config.services));
+        self.services = Some(ai::services_for(&self.fs, &self.root, &self.config.services));
     }
 }
 

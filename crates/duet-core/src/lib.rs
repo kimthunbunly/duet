@@ -17,6 +17,7 @@ pub mod indent;
 pub mod keymap;
 pub mod markdown;
 pub mod nav;
+pub mod pfs;
 pub mod project_search;
 pub mod review;
 pub mod search;
