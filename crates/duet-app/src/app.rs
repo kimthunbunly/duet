@@ -1714,6 +1714,10 @@ impl eframe::App for CopaneApp {
             self.title = title;
         }
 
+        // Before anything is drawn: keys typed in a pane must not press a button or project tab.
+        if self.modal.is_none() && !self.input_blocked {
+            crate::keys::drop_widget_focus(&ctx);
+        }
         let events = if self.modal.is_none() && self.recent_page.is_none() && !self.input_blocked { self.route_keys(&ctx) } else { vec![] };
         if self.focus == Focus::Tree && self.modal.is_none() {
             self.tree_keys(&events);
