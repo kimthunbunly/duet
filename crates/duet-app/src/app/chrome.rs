@@ -468,15 +468,26 @@ impl CopaneApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let active = self.buffers.active_id();
+                // Short of room, the tabs farthest from the active one show only their icon.
+                const COMPACT_W: f32 = 42.0;
+                let mut titles = vec![];
                 for b in self.buffers.list() {
-                    let is_active = Some(b.id) == active;
-                    let dirty = b.maybe_dirty() && b.dirty();
                     let label = format!("{}{}", b.name, if b.conflict { " ⚠" } else { "" });
-                    let text_color = if is_active { c(col::TEXT) } else { c(col::DIM) };
+                    let text_color = if Some(b.id) == active { c(col::TEXT) } else { c(col::DIM) };
                     let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), text_color);
                     let ic = icon_for(&b.name, false, false, self.config.tree.icons);
+                    titles.push((galley, ic, text_color));
+                }
+                let full: Vec<f32> = titles.iter().map(|(g, ic, _)| g.size().x + if ic.is_some() { 20.0 } else { 0.0 } + 46.0).collect();
+                // Without file icons there is nothing to shrink to: the title stays.
+                let small: Vec<f32> = titles.iter().zip(&full).map(|((_, ic, _), w)| if ic.is_some() { COMPACT_W } else { *w }).collect();
+                let active_i = self.buffers.list().iter().position(|b| Some(b.id) == active);
+                let compact = crate::tab_fit::compact_tabs(&full, &small, active_i, strip.width());
+                for (i, (b, (galley, ic, text_color))) in self.buffers.list().iter().zip(titles).enumerate() {
+                    let is_active = Some(b.id) == active;
+                    let dirty = b.maybe_dirty() && b.dirty();
                     let icon_w = if ic.is_some() { 20.0 } else { 0.0 };
-                    let w = galley.size().x + icon_w + 46.0;
+                    let w = if compact[i] { small[i] } else { full[i] };
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, HEADER_H), Sense::click());
                     let p = ui.painter();
                     if is_active {
@@ -486,6 +497,27 @@ impl CopaneApp {
                         p.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, c(col::CURRENT_LINE_BG));
                     }
                     p.vline(rect.right() - 0.5, rect.shrink2(vec2(0.0, 9.0)).y_range(), Stroke::new(1.0, c(col::DIVIDER)));
+                    if is_active && self.tab_shown != active {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    if compact[i] {
+                        if let Some(ic) = ic {
+                            p.text(rect.center(), Align2::CENTER_CENTER, ic.glyph, FontId::monospace(14.0), c(ic.color).gamma_multiply(0.7));
+                        }
+                        // Unsaved or in conflict: a dot at the icon's corner.
+                        if dirty || b.conflict {
+                            p.circle_filled(rect.center() + vec2(10.0, -8.0), 3.0, c(if b.conflict { col::WARN } else { col::DIM }));
+                        }
+                        // No ×: a click shows the tab in full, a middle-click closes it.
+                        if resp.clicked() {
+                            activate = Some(b.id);
+                        }
+                        if resp.middle_clicked() {
+                            close = Some(b.id);
+                        }
+                        resp.on_hover_text(&b.rel_path);
+                        continue;
+                    }
                     let mut x = rect.left() + 14.0;
                     if let Some(ic) = ic {
                         let color = if is_active { c(ic.color) } else { c(ic.color).gamma_multiply(0.7) };
@@ -512,6 +544,7 @@ impl CopaneApp {
                     }
                     resp.on_hover_text(&b.rel_path);
                 }
+                self.tab_shown = active;
             });
         });
         if let Some(id) = activate {

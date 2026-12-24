@@ -210,6 +210,8 @@ pub struct CopaneApp {
     picker_recent: usize,
     /// Wheel movement over the tab row not yet turned into a tab switch.
     tab_wheel: f32,
+    /// The editor tab last scrolled into view (again when another becomes active).
+    tab_shown: Option<u64>,
     /// A CLI asks a question at start: focus goes to it once no dialog is open.
     pending_question: Option<String>,
 }
@@ -263,6 +265,7 @@ impl CopaneApp {
             search: search::SearchPanel::default(),
             picker_recent: 0,
             tab_wheel: 0.0,
+            tab_shown: None,
             pending_question: None,
             buffers: BufferStore::new(fs.clone(), &root),
             fs,

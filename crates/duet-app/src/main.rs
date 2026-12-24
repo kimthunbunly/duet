@@ -13,6 +13,7 @@ mod os_notify;
 mod remote_dialog;
 mod sf_symbols;
 mod style;
+mod tab_fit;
 mod watcher;
 mod welcome;
 mod updates;

@@ -1109,12 +1109,37 @@ impl AiPane {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, c(col::PANEL_BG));
         painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, if focused { c(col::BORDER_FOCUSED) } else { c(col::DIVIDER) }));
-        let mut x = rect.left() + 8.0;
         let mut activate = None;
         let mut close = None;
         let mut restart = None;
         let n_tabs = self.sessions.len();
-        for (i, s) in self.sessions.iter().enumerate() {
+        // Short of room, the tabs farthest from the active one show only their icon and status
+        // dot; "+" (and "Fix with AI") always keep their place.
+        const GAP: f32 = 4.0;
+        const COMPACT_W: f32 = 34.0;
+        let fix_w = if self.sessions.get(self.active).is_some_and(|s| s.error.is_some()) { 122.0 } else { 0.0 };
+        let strip = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top()), pos2((rect.right() - fix_w - 34.0).max(rect.left() + 8.0), rect.bottom()));
+        let extra = |s: &Session| 30.0 + 14.0 + if matches!(s.kind, Kind::Service { .. }) { 22.0 } else { 0.0 } + 26.0;
+        let galleys: Vec<_> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let color = if i == self.active { c(col::TEXT) } else { c(col::DIM) };
+                let mut job = egui::text::LayoutJob::simple_singleline(s.label(), FontId::proportional(12.5), color);
+                // A title longer than the whole strip ends in "…".
+                job.wrap = egui::text::TextWrapping::truncate_at_width((strip.width() - extra(s) - GAP).max(24.0));
+                painter.layout_job(job)
+            })
+            .collect();
+        let full: Vec<f32> = self.sessions.iter().zip(&galleys).map(|(s, g)| extra(s) + g.size().x + GAP).collect();
+        let compact = crate::tab_fit::compact_tabs(&full, &vec![COMPACT_W + GAP; n_tabs], Some(self.active), strip.width());
+        let widths: Vec<f32> = full.iter().zip(&compact).map(|(w, small)| if *small { COMPACT_W + GAP } else { *w }).collect();
+        let mut x = strip.left() - crate::tab_fit::strip_offset(&widths, self.active, strip.width());
+        let tabs_end = (x + widths.iter().sum::<f32>()).min(strip.right());
+        let header_painter = painter;
+        let painter = ui.painter_at(strip);
+        for ((i, s), galley) in self.sessions.iter().enumerate().zip(galleys) {
             let active = i == self.active;
             // Activity: working (green), finished while away (clay), asks you (amber), error, stopped.
             let (dot, tip) = if s.error.is_some() {
@@ -1137,28 +1162,32 @@ impl AiPane {
             };
             // Inside the chip: kind icon, title, status dot, ↻ (a dev server's), ×.
             let service = matches!(s.kind, Kind::Service { .. });
-            let galley = painter.layout_no_wrap(s.label(), FontId::proportional(12.5), c(col::TEXT));
-            let w = 30.0 + galley.size().x + 14.0 + if service { 22.0 } else { 0.0 } + 26.0;
+            let small = compact[i];
+            let w = widths[i] - GAP;
             let tab = Rect::from_min_size(pos2(x, rect.top() + 5.0), vec2(w, rect.height() - 10.0));
             let label_x = tab.left() + 30.0;
-            let dot_c = pos2(label_x + galley.size().x + 9.0, tab.center().y);
-            let restart_rect = service.then(|| Rect::from_center_size(pos2(dot_c.x + 17.0, tab.center().y), vec2(18.0, 18.0)));
+            let dot_c = if small { tab.center() + vec2(10.0, -7.0) } else { pos2(label_x + galley.size().x + 9.0, tab.center().y) };
+            let restart_rect = (service && !small).then(|| Rect::from_center_size(pos2(dot_c.x + 17.0, tab.center().y), vec2(18.0, 18.0)));
             let close_rect = Rect::from_center_size(pos2(tab.right() - 12.0, tab.center().y), vec2(16.0, 16.0));
             let pointer = ui.input(|i| i.pointer.hover_pos());
             // The last tab has no ×: restart it instead (Enter, once it exits).
             let one = n_tabs < 2;
-            let over_close = !one && pointer.is_some_and(|p| close_rect.contains(p));
+            // An icon-only tab has neither × nor ↻: a click shows it in full, a middle-click closes it.
+            let over_close = !one && !small && pointer.is_some_and(|p| close_rect.contains(p));
             let over_restart = restart_rect.is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
             let tip = if over_restart { "Restart the dev server" } else if over_close { "Close" } else { tip };
-            let resp = ui.interact(tab, ui.scope_id().with(("ai-tab", s.id)), Sense::click()).on_hover_text(tip);
+            let tip = if small { format!("{}\n{tip}", s.label()) } else { tip.to_string() };
+            let resp = ui.interact(tab.intersect(strip), ui.scope_id().with(("ai-tab", s.id)), Sense::click()).on_hover_text(tip);
             if active {
                 painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::TAB_ACTIVE_BG));
             } else if resp.hovered() {
                 painter.rect_filled(tab, crate::style::RADIUS_CHIP, c(col::CURRENT_LINE_BG));
             }
             let text_color = if active { c(col::TEXT) } else { c(col::DIM) };
-            painter.text(pos2(tab.left() + 17.0, tab.center().y), Align2::CENTER_CENTER, s.kind.icon(), FontId::monospace(13.0), text_color);
-            painter.galley(pos2(label_x, tab.center().y - galley.size().y / 2.0), galley, text_color);
+            painter.text(pos2(tab.left() + if small { w / 2.0 } else { 17.0 }, tab.center().y), Align2::CENTER_CENTER, s.kind.icon(), FontId::monospace(13.0), text_color);
+            if !small {
+                painter.galley(pos2(label_x, tab.center().y - galley.size().y / 2.0), galley, text_color);
+            }
             painter.circle_filled(dot_c, 3.5, c(dot));
             // A dev server's tab: ↻ restarts it (a fresh shell running its command again).
             if let Some(r) = restart_rect
@@ -1169,7 +1198,7 @@ impl AiPane {
                 }
                 painter.text(r.center(), Align2::CENTER_CENTER, crate::style::icon::REFRESH, FontId::monospace(12.0), c(if over_restart { col::TEXT } else { col::DIM }));
             }
-            if (resp.hovered() || active) && !one {
+            if (resp.hovered() || active) && !one && !small {
                 if over_close {
                     painter.rect_filled(close_rect, crate::style::RADIUS_CONTROL, c(col::HOVER_BG));
                 }
@@ -1187,10 +1216,11 @@ impl AiPane {
             if resp.middle_clicked() && !one {
                 close = Some(i);
             }
-            x += w + 4.0;
+            x += w + GAP;
         }
+        let painter = header_painter;
         // "+": new agent / terminal / dev server.
-        let plus = Rect::from_min_size(pos2(x + 2.0, rect.top() + 5.0), vec2(26.0, rect.height() - 10.0));
+        let plus = Rect::from_min_size(pos2(tabs_end + 2.0, rect.top() + 5.0), vec2(26.0, rect.height() - 10.0));
         let plus_resp = ui.interact(plus, ui.scope_id().with("ai-plus"), Sense::click()).on_hover_text("New agent, terminal or dev server");
         if plus_resp.hovered() || self.menu_open {
             painter.rect_filled(plus, crate::style::RADIUS_CHIP, c(col::HOVER_BG));
